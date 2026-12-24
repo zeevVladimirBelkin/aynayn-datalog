@@ -1,6 +1,7 @@
-import type { Goal, Predicate, Program, Term } from "./ast.js";
+﻿import type { Goal, Predicate, Program, Term } from "./ast.js";
 import { parse } from "./parser.js";
 import { readForeignDeclarations, type ForeignFunctionDeclaration } from "./ffi.js";
+import { validateProgramTypes } from "./types.js";
 
 export interface ProgramIR {
   readonly irVersion: 1;
@@ -9,7 +10,7 @@ export interface ProgramIR {
   readonly foreignFunctions: readonly ForeignFunctionDeclaration[];
   readonly dependencies: readonly { readonly from: string; readonly to: string; readonly negative: boolean }[];
 }
-export interface CompileOptions { readonly foreignModules?: Readonly<Record<string,string>> }
+export interface CompileOptions { readonly foreignModules?: Readonly<Record<string,string>>; readonly runtimeModule?: string }
 export class CompileError extends Error { constructor(message:string){super(message);this.name="CompileError";} }
 
 function variables(term:Term, output:Set<string>):void {
@@ -73,6 +74,7 @@ function validateStratification(edges:ProgramIR["dependencies"]):void {
 export function compileToIR(source:string,options:CompileOptions={}):ProgramIR {
   const program=parse(source);validateSafety(program);
   const foreignFunctions=readForeignDeclarations(program);
+  validateProgramTypes(program,foreignFunctions);
   for(const fn of foreignFunctions)if(!options.foreignModules?.[fn.module])throw new CompileError(`Missing build configuration for foreign module ${fn.module}`);
   const deps=dependencies(program);validateStratification(deps);
   return {irVersion:1,clauses:program.clauses,directives:program.directives,foreignFunctions,dependencies:deps};
@@ -81,10 +83,14 @@ export function emitJavaScriptModule(ir:ProgramIR,options:CompileOptions):string
   const imports=new Map<string,string>();
   for(const fn of ir.foreignFunctions){const specifier=options.foreignModules?.[fn.module];if(!specifier)throw new CompileError(`Missing build configuration for foreign module ${fn.module}`);imports.set(fn.module,specifier);}
   const lines:string[]=[];let index=0;const aliases=new Map<string,string>();
+  lines.push(`import { FixpointEngine as __FixpointEngine } from ${JSON.stringify(options.runtimeModule??"@aynayn/datalog/runtime")};`);
   for(const [name,specifier] of imports){const alias=`__foreign${index++}`;aliases.set(name,alias);lines.push(`import * as ${alias} from ${JSON.stringify(specifier)};`);}
   lines.push(`export const programIR = Object.freeze(${JSON.stringify({irVersion:ir.irVersion,clauses:ir.clauses,directives:ir.directives,dependencies:ir.dependencies})});`);
   const bindings=ir.foreignFunctions.map((fn)=>`${JSON.stringify(`${fn.name}/${fn.argumentTypes.length}`)}: ${aliases.get(fn.module)}[${JSON.stringify(fn.exportName)}]`);
   lines.push(`export const foreignFunctions = Object.freeze({${bindings.join(",")}});`);
-  lines.push("export default Object.freeze({ programIR, foreignFunctions });");
+  lines.push("const __foreignRegistry = new Map(Object.entries(foreignFunctions));");
+  lines.push("export function createEngine(options = {}) { return new __FixpointEngine(programIR, { ...options, foreignFunctions: __foreignRegistry }); }");
+  lines.push("export function query(goal, options = {}) { return createEngine(options).query(goal); }");
+  lines.push("export default Object.freeze({ programIR, foreignFunctions, createEngine, query });");
   return lines.join("\n")+"\n";
 }
