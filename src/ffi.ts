@@ -1,4 +1,4 @@
-import { resolve, isAbsolute } from "node:path";
+﻿import { resolve, isAbsolute } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Predicate, Program, Term } from "./ast.js";
 
@@ -82,3 +82,61 @@ export async function loadForeignFunctions(program: Program, modules: ForeignMod
   return registry;
 }
 export function foreignFunctionKey(predicate: Predicate): string { return `${predicate.name}/${predicate.args.length}`; }
+
+export interface ForeignPredicateDeclaration {
+  readonly module: string;
+  readonly name: string;
+  readonly exportName: string;
+  readonly argumentTypes: readonly string[];
+  readonly pure: boolean;
+  readonly deterministic: boolean;
+}
+export type ForeignPredicate = (args: readonly Term[]) => Iterable<readonly Term[]>;
+export type ForeignPredicateRegistry = ReadonlyMap<string, ForeignPredicate>;
+
+export function readForeignPredicateDeclarations(program:Program):ForeignPredicateDeclaration[]{
+  const declaredModules=new Set<string>();
+  const declarations:ForeignPredicateDeclaration[]=[];
+  const keys=new Set<string>();
+  for(const directive of program.directives){
+    if(directive.name==="foreign_module"){
+      if(directive.args.length!==1)throw new Error("foreign_module/1 expected");
+      declaredModules.add(atom(directive.args[0],"module name"));
+      continue;
+    }
+    if(directive.name!=="foreign_predicate")continue;
+    if(directive.args.length!==4)throw new Error("foreign_predicate/4 expected");
+    const module=atom(directive.args[0],"logical module name");
+    const name=atom(directive.args[1],"predicate name");
+    const argumentTypes=list(directive.args[2],"predicate argument types").map((item)=>atom(item,"argument type"));
+    const predicateKey=name+"/"+argumentTypes.length;
+    if(keys.has(predicateKey))throw new Error("Duplicate foreign predicate declaration: "+predicateKey);
+    keys.add(predicateKey);
+    const {flags,exportName}=optionNames(directive.args[3]!);
+    if(flags.has("async"))throw new Error("Asynchronous foreign predicates are not supported by this runtime");
+    declarations.push({
+      module,name,exportName:exportName??name,argumentTypes,
+      pure:flags.has("pure"),
+      deterministic:!flags.has("nondeterministic")
+    });
+  }
+  for(const declaration of declarations)if(!declaredModules.has(declaration.module))throw new Error(`Foreign module ${declaration.module} was not declared`);
+  return declarations;
+}
+export async function loadForeignPredicates(program:Program,modules:ForeignModuleConfig):Promise<ForeignPredicateRegistry>{
+  const declarations=readForeignPredicateDeclarations(program);
+  const namespaces=new Map<string,Record<string,unknown>>();
+  for(const declaration of declarations){
+    const specifier=modules[declaration.module];
+    if(!specifier)throw new Error(`No module mapping configured for ${declaration.module}`);
+    if(!namespaces.has(declaration.module))namespaces.set(declaration.module,await import(moduleSpecifier(specifier)) as Record<string,unknown>);
+  }
+  const registry=new Map<string,ForeignPredicate>();
+  for(const declaration of declarations){
+    const namespace=namespaces.get(declaration.module)!;
+    const predicate=namespace[declaration.exportName];
+    if(typeof predicate!=="function")throw new Error(`Export ${declaration.exportName} not found in module ${declaration.module}`);
+    registry.set(`${declaration.name}/${declaration.argumentTypes.length}`,predicate as ForeignPredicate);
+  }
+  return registry;
+}

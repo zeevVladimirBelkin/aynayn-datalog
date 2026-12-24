@@ -25,3 +25,39 @@ test("rejects foreign functions whose logical module is undeclared", () => {
   const program = parse(":- foreign_function(missing, f, [], boolean, [pure, deterministic]).");
   assert.throws(() => readForeignDeclarations(program), /was not declared/);
 });
+
+test("loads and executes a nondeterministic relational foreign predicate", async () => {
+  const program = parse(`
+    :- foreign_module(morphology).
+    :- foreign_predicate(morphology, token_variants, [string, string], [pure, nondeterministic, export(tokenVariants)]).
+    source("AynAyn").
+    variant(Input, Output) :- source(Input), token_variants(Input, Output).
+  `);
+  const { readForeignPredicateDeclarations, loadForeignPredicates } = await import("../dist/ffi.js");
+  const declarations = readForeignPredicateDeclarations(program);
+  assert.equal(declarations.length, 1);
+  assert.equal(declarations[0].deterministic, false);
+  const registry = await loadForeignPredicates(program, { morphology: "./fixtures/morphology.js" });
+  const engine = new FixpointEngine(program, { foreignPredicates: registry });
+  const results = engine.query("variant(Input, Output)");
+  assert.deepEqual(results.map((item) => item.bindings.Output.value).sort(), ["AYNAYN", "aynayn"]);
+  const proofs = engine.queryWithProvenance("variant(Input, Output)");
+  assert.ok(proofs.every((proof) => proof.provenance.some((source) => source.startsWith("ffi:token_variants/2:"))));
+});
+
+test("rejects foreign predicates whose logical module is undeclared", async () => {
+  const program = parse(":- foreign_predicate(missing, lookup, [string], [pure]).");
+  const { readForeignPredicateDeclarations } = await import("../dist/ffi.js");
+  assert.throws(() => readForeignPredicateDeclarations(program), /was not declared/);
+});
+
+test("validates values returned by relational foreign predicates", () => {
+  const program = parse(`
+    :- foreign_predicate(morphology, normalize, [string, string], [pure]).
+    source("word").
+    result(Output) :- source(Input), normalize(Input, Output).
+  `);
+  const invalid = new Map([["normalize/2", (args) => [[args[0], { kind: "number", value: 7 }]]]]);
+  const engine = new FixpointEngine(program, { foreignPredicates: invalid });
+  assert.throws(() => engine.query("result(Output)"), /expected string, got integer/i);
+});

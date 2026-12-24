@@ -10,6 +10,7 @@ test("builds a structured IR and emits an executable module with FFI bindings", 
   const source = `
     :- foreign_module(morphology).
     :- foreign_function(morphology, vowel_confidence, [string, number], float, [pure, deterministic, export(vowelConfidence)]).
+    :- foreign_predicate(morphology, token_variants, [string, string], [pure, nondeterministic, export(tokenVariants)]).
     candidate(T, S) :- token(T), S is vowel_confidence(T, 2).
   `;
   const options = { foreignModules: { morphology: "./lib/morphology.js" } };
@@ -19,6 +20,9 @@ test("builds a structured IR and emits an executable module with FFI bindings", 
   const output = emitJavaScriptModule(ir, options);
   assert.match(output, /import \{ FixpointEngine as __FixpointEngine \}/);
   assert.match(output, /vowel_confidence\/2/);
+  assert.match(output, /__headEvaluators/);
+  assert.match(output, /headEvaluators: __headEvaluators/);
+  assert.match(output, /foreignPredicates: __foreignPredicateRegistry/);
   assert.match(output, /export function createEngine/);
 });
 
@@ -31,8 +35,11 @@ test("generated module creates a working engine with statically imported FFI fun
   const source = `
     :- foreign_module(morphology).
     :- foreign_function(morphology, vowel_confidence, [string, number], float, [pure, deterministic, export(vowelConfidence)]).
-    token("كبير").
+    :- foreign_predicate(morphology, token_variants, [string, string], [pure, nondeterministic, export(tokenVariants)]).
+    token("كبير"). token("AynAyn").
     score(T, S) :- token(T), S is vowel_confidence(T, 2).
+    wrapped(pair(T, [tagged])) :- token(T).
+    variant(T, N) :- token(T), token_variants(T, N).
   `;
   const moduleUrl = pathToFileURL(resolve("fixtures/morphology.js")).href;
   const runtimeModule = pathToFileURL(resolve("dist/runtime.js")).href;
@@ -45,11 +52,30 @@ test("generated module creates a working engine with statically imported FFI fun
     const generated = await import(pathToFileURL(file).href);
     assert.equal(generated.foreignFunctions["vowel_confidence/2"]("كبير", 2), 0.93);
     assert.equal(generated.programIR.irVersion, 1);
-    const results = generated.createEngine().query("score(T, S)");
-    assert.equal(results.length, 1);
-    assert.equal(results[0].bindings.S.value, 0.93);
+    assert.equal(typeof generated.foreignPredicates["token_variants/2"], "function");
+    const engine = generated.createEngine();
+    const results = engine.query("score(T, S)");
+    assert.equal(results.length, 2);
+    assert.ok(results.some((item) => item.bindings.S.value === 0.93));
+    assert.ok(engine.lastEvaluationStats.compiledHeadEvaluations > 0);
+    const wrapped = engine.query("wrapped(X)")[0].bindings.X;
+    assert.equal(wrapped.kind, "compound");
+    assert.equal(wrapped.functor, "pair");
+    assert.equal(wrapped.args[0].value, "كبير");
+    assert.equal(wrapped.args[1].kind, "list");
+    assert.equal(wrapped.args[1].items[0].value, "tagged");
+    assert.deepEqual(engine.query("variant(T, N)").map((item) => item.bindings.N.value).filter((value) => value.toLowerCase() === "aynayn").sort(), ["AYNAYN", "aynayn"]);
     assert.equal(generated.query("score(T, S)")[0].bindings.T.value, "كبير");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+test("rejects a relational foreign predicate that conflicts with a local predicate", () => {
+  const source = `
+    :- foreign_module(morphology).
+    :- foreign_predicate(morphology, normalize, [string], [pure]).
+    normalize("local").
+  `;
+  assert.throws(() => compileToIR(source, { foreignModules: { morphology: "./fixtures/morphology.js" } }), /conflicts with a local predicate/i);
 });

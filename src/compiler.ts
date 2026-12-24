@@ -1,6 +1,6 @@
 ﻿import type { Goal, Predicate, Program, Term } from "./ast.js";
 import { parse } from "./parser.js";
-import { readForeignDeclarations, type ForeignFunctionDeclaration } from "./ffi.js";
+import { readForeignDeclarations, readForeignPredicateDeclarations, type ForeignFunctionDeclaration, type ForeignPredicateDeclaration } from "./ffi.js";
 import { validateProgramTypes } from "./types.js";
 
 export interface ProgramIR {
@@ -8,6 +8,7 @@ export interface ProgramIR {
   readonly clauses: Program["clauses"];
   readonly directives: readonly Predicate[];
   readonly foreignFunctions: readonly ForeignFunctionDeclaration[];
+  readonly foreignPredicates: readonly ForeignPredicateDeclaration[];
   readonly dependencies: readonly { readonly from: string; readonly to: string; readonly negative: boolean }[];
 }
 export interface CompileOptions { readonly foreignModules?: Readonly<Record<string,string>>; readonly runtimeModule?: string }
@@ -74,23 +75,39 @@ function validateStratification(edges:ProgramIR["dependencies"]):void {
 export function compileToIR(source:string,options:CompileOptions={}):ProgramIR {
   const program=parse(source);validateSafety(program);
   const foreignFunctions=readForeignDeclarations(program);
-  validateProgramTypes(program,foreignFunctions);
-  for(const fn of foreignFunctions)if(!options.foreignModules?.[fn.module])throw new CompileError(`Missing build configuration for foreign module ${fn.module}`);
+  const foreignPredicates=readForeignPredicateDeclarations(program);
+  for(const declaration of foreignPredicates){
+    const id=declaration.name+"/"+declaration.argumentTypes.length;
+    if(program.clauses.some((clause)=>predicateKey(clause.head)===id))throw new CompileError("Foreign predicate conflicts with a local predicate: "+id);
+  }
+  validateProgramTypes(program,foreignFunctions,foreignPredicates);
+  for(const fn of [...foreignFunctions,...foreignPredicates])if(!options.foreignModules?.[fn.module])throw new CompileError("Missing build configuration for foreign module "+fn.module);
   const deps=dependencies(program);validateStratification(deps);
-  return {irVersion:1,clauses:program.clauses,directives:program.directives,foreignFunctions,dependencies:deps};
+  return {irVersion:1,clauses:program.clauses,directives:program.directives,foreignFunctions,foreignPredicates,dependencies:deps};
 }
 export function emitJavaScriptModule(ir:ProgramIR,options:CompileOptions):string {
   const imports=new Map<string,string>();
-  for(const fn of ir.foreignFunctions){const specifier=options.foreignModules?.[fn.module];if(!specifier)throw new CompileError(`Missing build configuration for foreign module ${fn.module}`);imports.set(fn.module,specifier);}
+  for(const fn of [...ir.foreignFunctions,...ir.foreignPredicates]){const specifier=options.foreignModules?.[fn.module];if(!specifier)throw new CompileError(`Missing build configuration for foreign module ${fn.module}`);imports.set(fn.module,specifier);}
   const lines:string[]=[];let index=0;const aliases=new Map<string,string>();
   lines.push(`import { FixpointEngine as __FixpointEngine } from ${JSON.stringify(options.runtimeModule??"@aynayn/datalog/runtime")};`);
   for(const [name,specifier] of imports){const alias=`__foreign${index++}`;aliases.set(name,alias);lines.push(`import * as ${alias} from ${JSON.stringify(specifier)};`);}
   lines.push(`export const programIR = Object.freeze(${JSON.stringify({irVersion:ir.irVersion,clauses:ir.clauses,directives:ir.directives,dependencies:ir.dependencies})});`);
   const bindings=ir.foreignFunctions.map((fn)=>`${JSON.stringify(`${fn.name}/${fn.argumentTypes.length}`)}: ${aliases.get(fn.module)}[${JSON.stringify(fn.exportName)}]`);
   lines.push(`export const foreignFunctions = Object.freeze({${bindings.join(",")}});`);
+  const ruleKernels=ir.clauses.filter((clause)=>clause.body.length>0).map((clause,ruleIndex)=>{
+    const projections=clause.head.args.map((term)=>{
+      const names=new Set<string>();variables(term,names);
+      return names.size?"reifyTerm("+JSON.stringify(term)+", substitution)":JSON.stringify(term);
+    });
+    return "["+ruleIndex+", (substitution, reifyTerm) => ["+projections.join(", ")+"]]";
+  });
+  lines.push("const __headEvaluators = new Map(["+ruleKernels.join(",")+" ]);");
+  const predicateBindings=ir.foreignPredicates.map((fn)=>JSON.stringify(fn.name+"/"+fn.argumentTypes.length)+": "+aliases.get(fn.module)+"["+JSON.stringify(fn.exportName)+"]");
+  lines.push("export const foreignPredicates = Object.freeze({"+predicateBindings.join(",")+"});");
+  lines.push("const __foreignPredicateRegistry = new Map(Object.entries(foreignPredicates));");
   lines.push("const __foreignRegistry = new Map(Object.entries(foreignFunctions));");
-  lines.push("export function createEngine(options = {}) { return new __FixpointEngine(programIR, { ...options, foreignFunctions: __foreignRegistry }); }");
+  lines.push("export function createEngine(options = {}) { return new __FixpointEngine(programIR, { ...options, foreignFunctions: __foreignRegistry, foreignPredicates: __foreignPredicateRegistry, headEvaluators: __headEvaluators }); }");
   lines.push("export function query(goal, options = {}) { return createEngine(options).query(goal); }");
-  lines.push("export default Object.freeze({ programIR, foreignFunctions, createEngine, query });");
+  lines.push("export default Object.freeze({ programIR, foreignFunctions, foreignPredicates, createEngine, query });");
   return lines.join("\n")+"\n";
 }

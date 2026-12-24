@@ -40,8 +40,36 @@ test("weighted query applies hard constraints independently of evidence strength
 test("rejects malformed evidence relation tuples and unknown candidate references", () => {
   assert.throws(() => evaluateFixpoint("candidate(a). evidence(a, id).").rankCandidates({
     candidates: "candidate/1", evidence: "evidence/2"
-  }), /arity 7/);
+  }), /arity 7 or 8/);
   assert.throws(() => evaluateFixpoint("candidate(a). evidence(b, id, f, 1, 1, 1, []).").rankCandidates({
     candidates: "candidate/1", evidence: "evidence/7"
   }), /unknown candidate/);
+});
+
+test("counts alternative derivations of one evidence tuple only once", () => {
+  const source = `
+    candidate(c).
+    origin(first). origin(second).
+    evidence(c, shared_signal, vowel_quality, 1, 1, 1, [source_mark]) :- origin(first).
+    evidence(c, shared_signal, vowel_quality, 1, 1, 1, [source_mark]) :- origin(second).
+  `;
+  const [result] = evaluateFixpoint(source).rankCandidates({
+    candidates: "candidate/1", evidence: "evidence/7"
+  });
+  assert.equal(result.score, 1);
+  assert.deepEqual(result.evidenceIds, ["shared_signal"]);
+});
+
+test("accepts explicit correlation groups in evidence/8", () => {
+  const source = `
+    candidate(c).
+    evidence(c, model_a, vowel_quality, 2, 1, 1, [source_a], same_model_family).
+    evidence(c, model_b, morphology, 3, 1, 1, [source_b], same_model_family).
+    evidence(c, lexicon, lexical, 4, 1, 1, [source_c], lexicon_family).
+  `;
+  const [result] = evaluateFixpoint(source).rankCandidates({
+    candidates: "candidate/1", evidence: "evidence/8"
+  });
+  assert.equal(result.score, 6);
+  assert.deepEqual(result.evidenceIds, ["model_a", "lexicon"]);
 });
