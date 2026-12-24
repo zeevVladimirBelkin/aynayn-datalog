@@ -3,7 +3,7 @@ import type { ArithmeticExpression, Goal, Program, Term } from "./ast.js";
 import type { ForeignFunctionDeclaration, ForeignPredicateDeclaration } from "./ffi.js";
 
 export type DatalogType = "any" | "term" | "atom" | "string" | "number" | "integer" | "float" | "boolean" | "list";
-export type DatalogTypeSpec = DatalogType | { readonly kind: "list"; readonly item: DatalogTypeSpec };
+export type DatalogTypeSpec = DatalogType | { readonly kind: "list"; readonly item: DatalogTypeSpec } | { readonly kind: "variable"; readonly name: string };
 export type PredicateTypeSignatures = ReadonlyMap<string, readonly DatalogTypeSpec[]>;
 
 export class TypeCheckError extends Error {
@@ -13,14 +13,31 @@ const supported=new Set<DatalogType>(["any","term","atom","string","number","int
 function isListSpec(type:DatalogTypeSpec):type is {readonly kind:"list";readonly item:DatalogTypeSpec}{
   return typeof type==="object"&&type.kind==="list";
 }
+function isTypeVariable(type:DatalogTypeSpec):type is {readonly kind:"variable";readonly name:string}{
+  return typeof type==="object"&&type.kind==="variable";
+}
+type TypeBindings=Map<string,DatalogTypeSpec>;
+function instantiateType(type:DatalogTypeSpec,scope:string):DatalogTypeSpec{
+  if(isTypeVariable(type))return {kind:"variable",name:scope+":"+type.name};
+  return isListSpec(type)?{kind:"list",item:instantiateType(type.item,scope)}:type;
+}
+function resolveType(type:DatalogTypeSpec,bindings:TypeBindings):DatalogTypeSpec{
+  if(isTypeVariable(type)){
+    const bound=bindings.get(type.name);
+    if(!bound)return type;
+    const resolved=resolveType(bound,bindings);bindings.set(type.name,resolved);return resolved;
+  }
+  return isListSpec(type)?{kind:"list",item:resolveType(type.item,bindings)}:type;
+}
 function typeLabel(type:DatalogTypeSpec):string{
-  return isListSpec(type)?"list("+typeLabel(type.item)+")":type;
+  return isListSpec(type)?"list("+typeLabel(type.item)+")":isTypeVariable(type)?type.name:type;
 }
 function parseType(term:Term):DatalogTypeSpec {
+  if(term.kind==="variable")return {kind:"variable",name:term.name};
   if(term.kind==="compound"&&term.functor==="list"&&term.args.length===1){
     return {kind:"list",item:parseType(term.args[0]!)};
   }
-  if(term.kind!=="atom"&&term.kind!=="string")throw new TypeCheckError("Type names must be atoms, strings, or list(Type)");
+  if(term.kind!=="atom"&&term.kind!=="string")throw new TypeCheckError("Type names must be atoms, strings, variables, or list(Type)");
   if(!supported.has(term.value as DatalogType))throw new TypeCheckError("Unsupported Datalog type: "+term.value);
   return term.value as DatalogType;
 }
@@ -36,6 +53,7 @@ function typeOf(term:Term):DatalogTypeSpec {
   }
   return "term";
 }function compatible(actual:DatalogTypeSpec,expected:DatalogTypeSpec):boolean {
+  if(isTypeVariable(actual)||isTypeVariable(expected))return true;
   if(actual==="any"||expected==="any"||expected==="term"||actual==="term")return true;
   if(isListSpec(expected)){
     if(actual==="list")return true;
@@ -47,20 +65,23 @@ function typeOf(term:Term):DatalogTypeSpec {
   if(expected==="integer")return actual==="integer";
   return actual===expected;
 }
-function unifyTypes(a:DatalogTypeSpec,b:DatalogTypeSpec):DatalogTypeSpec {
+function unifyTypes(a:DatalogTypeSpec,b:DatalogTypeSpec,bindings:TypeBindings=new Map()):DatalogTypeSpec {
+  a=resolveType(a,bindings);b=resolveType(b,bindings);
+  if(isTypeVariable(a)){if(isTypeVariable(b)&&a.name===b.name)return a;bindings.set(a.name,b);return b;}
+  if(isTypeVariable(b)){bindings.set(b.name,a);return a;}
+  if(isListSpec(a)&&isListSpec(b))return {kind:"list",item:unifyTypes(a.item,b.item,bindings)};
   if(compatible(a,b))return a==="any"||a==="term"?b:a;
   if(compatible(b,a))return b==="any"||b==="term"?a:b;
   throw new TypeCheckError("Incompatible types: "+typeLabel(a)+" and "+typeLabel(b));
 }
-function validateValue(term:Term,expected:DatalogTypeSpec,where:string):void{
-  if(isListSpec(expected)){
-    if(term.kind!=="list")throw new TypeCheckError(where+": expected "+typeLabel(expected)+", got "+typeOf(term));
-    term.items.forEach((item,index)=>validateValue(item,expected.item,where+" item "+(index+1)));
-    if(term.tail)validateValue(term.tail,expected,where+" tail");
-    return;
-  }
+function validateValue(term:Term,expected:DatalogTypeSpec,where:string,bindings:TypeBindings=new Map()):void{
   const actual=typeOf(term);
-  if(!compatible(actual,expected))throw new TypeCheckError(where+": expected "+typeLabel(expected)+", got "+typeLabel(actual));
+  const unified=unifyTypes(actual,expected,bindings);
+  if(isListSpec(unified)){
+    if(term.kind!=="list")throw new TypeCheckError(where+": expected "+typeLabel(unified)+", got "+typeLabel(actual));
+    term.items.forEach((item,index)=>validateValue(item,unified.item,where+" item "+(index+1),bindings));
+    if(term.tail)validateValue(term.tail,unified,where+" tail",bindings);
+  }
 }
 export function readPredicateTypeSignatures(program:Program):Map<string,readonly DatalogTypeSpec[]>{
   const signatures=new Map<string,readonly DatalogTypeSpec[]>();
@@ -86,36 +107,40 @@ export function readPredicateTypeSignatures(program:Program):Map<string,readonly
   const signature=signatures.get(predicateKey);
   if(!signature)return;
   if(signature.length!==args.length)throw new TypeCheckError("Predicate "+predicateKey+" expected arity "+signature.length+", got "+args.length);
-  args.forEach((arg,index)=>validateValue(arg,signature[index]!,"Predicate "+predicateKey+" argument "+(index+1)));
+  const bindings:TypeBindings=new Map();
+  args.forEach((arg,index)=>validateValue(arg,signature[index]!,"Predicate "+predicateKey+" argument "+(index+1),bindings));
 }
 export function validateProgramTypes(program:Program,foreign:readonly ForeignFunctionDeclaration[],foreignPredicates:readonly ForeignPredicateDeclaration[]=[]):void {
   const signatures=readPredicateTypeSignatures(program);
   const foreignMap=new Map(foreign.map((fn)=>[fn.name+"/"+fn.argumentTypes.length,fn]));
   const foreignPredicateMap=new Map(foreignPredicates.map((fn)=>[fn.name+"/"+fn.argumentTypes.length,fn]));
-  const validType=(value:string):DatalogType=>{
-    if(!supported.has(value as DatalogType))throw new TypeCheckError("Unsupported foreign function type: "+value);
+  const validType=(value:string):DatalogTypeSpec=>{
+    const nested=/^list\((.+)\)$/.exec(value);
+    if(nested)return {kind:"list",item:validType(nested[1]!)};
+    if(!supported.has(value as DatalogType))throw new TypeCheckError("Unsupported foreign function or predicate type: "+value);
     return value as DatalogType;
   };
   for(const fn of foreign){for(const type of fn.argumentTypes)validType(type);validType(fn.returnType);}
   for(const predicate of foreignPredicates)for(const type of predicate.argumentTypes)validType(type);
   for(const clause of program.clauses){
     const vars=new Map<string,DatalogTypeSpec>();
-    const constrain=(term:Term,expected:DatalogTypeSpec,where:string):void=>{
+    const ruleTypeBindings:TypeBindings=new Map();
+    let predicateInstantiation=0;
+    const constrain=(term:Term,expected:DatalogTypeSpec,where:string,typeBindings:TypeBindings=ruleTypeBindings):void=>{
       if(term.kind==="variable"){
         const previous=vars.get(term.name);
-        vars.set(term.name,previous?unifyTypes(previous,expected):expected);
+        vars.set(term.name,previous?unifyTypes(previous,expected,typeBindings):resolveType(expected,typeBindings));
         return;
       }
-      if(isListSpec(expected)){validateValue(term,expected,where);return;}
-      const actual=typeOf(term);
-      if(!compatible(actual,expected))throw new TypeCheckError(where+": expected "+typeLabel(expected)+", got "+typeLabel(actual));
+      validateValue(term,expected,where,typeBindings);
     };
     const checkPredicate=(name:string,args:readonly Term[],where:string):void=>{
       const signature=signatures.get(name+"/"+args.length);
       if(!signature)return;
-      args.forEach((arg,index)=>constrain(arg,signature[index]!,where+" argument "+(index+1)));
+      const scope="predicate"+(predicateInstantiation++);
+      args.forEach((arg,index)=>constrain(arg,instantiateType(signature[index]!,scope),where+" argument "+(index+1),ruleTypeBindings));
     };
-    const checkExpression=(expression:ArithmeticExpression,where:string):DatalogType=>{
+    const checkExpression=(expression:ArithmeticExpression,where:string):DatalogTypeSpec=>{
       if(expression.kind==="number")return Number.isInteger(expression.value)?"integer":"float";
       if(expression.kind==="variable"){
         constrain({kind:"variable",name:expression.name},"number",where);

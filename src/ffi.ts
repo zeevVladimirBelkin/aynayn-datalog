@@ -24,11 +24,16 @@ function list(term: Term | undefined, description: string): readonly Term[] {
   if (!term || term.kind !== "list") throw new Error(`Expected ${description} to be a list`);
   return term.items;
 }
-function optionNames(term: Term): { flags: Set<string>; exportName?: string } {
+function typeName(term:Term):string{
+  if(term.kind==="compound"&&term.functor==="list"&&term.args.length===1)return "list("+typeName(term.args[0]!)+")";
+  return atom(term,"type name");
+}
+function optionNames(term: Term, allowMode=false): { flags: Set<string>; exportName?: string } {
   const flags = new Set<string>(); let exportName: string | undefined;
   for (const option of list(term, "foreign function options")) {
     if (option.kind === "atom") flags.add(option.value);
     else if (option.kind === "compound" && option.functor === "export" && option.args.length === 1) exportName = atom(option.args[0], "export name");
+    else if (allowMode && option.kind === "compound" && option.functor === "mode" && option.args.length === 1) continue;
     else throw new Error("Unsupported foreign function option");
   }
   return { flags, ...(exportName ? { exportName } : {}) };
@@ -88,11 +93,28 @@ export interface ForeignPredicateDeclaration {
   readonly name: string;
   readonly exportName: string;
   readonly argumentTypes: readonly string[];
+  readonly argumentModes: readonly ForeignArgumentMode[];
   readonly pure: boolean;
   readonly deterministic: boolean;
 }
+export type ForeignArgumentMode = "any" | "in" | "out" | "inout";
 export type ForeignPredicate = (args: readonly Term[]) => Iterable<readonly Term[]>;
 export type ForeignPredicateRegistry = ReadonlyMap<string, ForeignPredicate>;
+
+function foreignPredicateOptions(term:Term):{flags:Set<string>;exportName?:string;modes?:ForeignArgumentMode[]} {
+  const parsed=optionNames(term,true);
+  let modes:ForeignArgumentMode[]|undefined;
+  for(const option of list(term,"foreign predicate options")){
+    if(option.kind!=="compound"||option.functor!=="mode"||option.args.length!==1)continue;
+    if(modes)throw new Error("Duplicate foreign predicate mode declaration");
+    modes=list(option.args[0],"foreign predicate argument modes").map((item)=>{
+      const value=atom(item,"foreign predicate argument mode");
+      if(value!=="in"&&value!=="out"&&value!=="inout")throw new Error("Unsupported foreign predicate argument mode: "+value);
+      return value;
+    });
+  }
+  return {...parsed,...(modes?{modes}:{})};
+}
 
 export function readForeignPredicateDeclarations(program:Program):ForeignPredicateDeclaration[]{
   const declaredModules=new Set<string>();
@@ -108,14 +130,16 @@ export function readForeignPredicateDeclarations(program:Program):ForeignPredica
     if(directive.args.length!==4)throw new Error("foreign_predicate/4 expected");
     const module=atom(directive.args[0],"logical module name");
     const name=atom(directive.args[1],"predicate name");
-    const argumentTypes=list(directive.args[2],"predicate argument types").map((item)=>atom(item,"argument type"));
+    const argumentTypes=list(directive.args[2],"predicate argument types").map(typeName);
     const predicateKey=name+"/"+argumentTypes.length;
     if(keys.has(predicateKey))throw new Error("Duplicate foreign predicate declaration: "+predicateKey);
     keys.add(predicateKey);
-    const {flags,exportName}=optionNames(directive.args[3]!);
+    const {flags,exportName,modes}=foreignPredicateOptions(directive.args[3]!);
     if(flags.has("async"))throw new Error("Asynchronous foreign predicates are not supported by this runtime");
+    if(modes&&modes.length!==argumentTypes.length)throw new Error("Foreign predicate "+predicateKey+" mode count must match its arity");
     declarations.push({
       module,name,exportName:exportName??name,argumentTypes,
+      argumentModes:modes??argumentTypes.map(()=>"any"),
       pure:flags.has("pure"),
       deterministic:!flags.has("nondeterministic")
     });

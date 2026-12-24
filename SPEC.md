@@ -35,12 +35,14 @@ The IR is a JavaScript object representation and is not restricted to JSON. It m
 The current code generator emits an executable ES module that:
 - embeds the structured program IR;
 - statically imports declared foreign JavaScript modules;
-- builds foreign-function and relational foreign-predicate registries;
+- builds foreign-function and relational foreign-predicate registries and their mode metadata;
 - emits a specialized head-projection kernel for each rule;
+- emits specialized argument-projection kernels and tuple-unification matchers for each ordinary positive body call;
+- emits dynamic join-selection kernels for contiguous positive relation-call segments in each rule;
 - imports the browser-safe FixpointEngine runtime;
 - exports createEngine() and query() entrypoints.
 
-For each rule, the generator now emits a specialized JavaScript head-projection kernel. Ground head terms are emitted as constants; variable-bearing compound/list terms are projected through the runtime reifier. The fixpoint engine invokes these kernels when constructing derived tuples. Body-goal matching, joins, recursion, and provenance propagation still use the generic runtime; specialized body evaluators, join kernels, and dead-rule elimination remain future optimizations.
+For each rule, the generator emits a specialized JavaScript head-projection kernel. Ground head terms are emitted as constants; variable-bearing compound/list terms are projected through the runtime reifier. Each positive body call also receives a specialized argument-projection kernel, keyed by its AST goal object. Ordinary local relation calls additionally receive a generated tuple matcher that emits direct per-position unification steps rather than iterating over argument positions in the generic runtime. For every contiguous segment of at least two ordinary positive relation calls, the generator emits a join-selection kernel and associates it with each goal in that segment. At runtime the kernel compares current candidate estimates and delta status, so variable bindings and semi-naive delta choices remain dynamic; barriers such as negation, arithmetic, comparisons, built-ins, and foreign predicates are not crossed. The runtime uses argument projections before foreign invocation, hash-index lookup, and unification, avoiding repeated generic AST traversal. The nested candidate iteration, proof propagation, and recursive delta variants remain runtime-managed; fully fused join loops, cost-specialized index probes, and dead-rule elimination remain future optimizations.
 
 ## 4. Foreign-function interface
 
@@ -77,7 +79,7 @@ Numeric foreign functions are available in arithmetic expressions through foreig
 
 A relational JavaScript export receives a tuple of reified Datalog terms and returns an iterable of complete argument tuples. It may reject the call (zero rows), succeed once, or produce multiple solutions. Returned tuples are unified with the original predicate arguments and validated against the declared types. Foreign predicates are join-planner barriers: preceding goals are evaluated first so input arguments can be bound before invocation. Asynchronous foreign calls are not supported.
 
-The current FFI distinguishes numeric value-returning functions from relational predicates that may produce zero, one, or multiple solutions. Argument modes, runtime enforcement of purity/determinism declarations, and asynchronous behavior remain open design work.
+The optional mode([in, out, inout]) option declares one mode per argument. in and inout arguments must be ground before invocation; out arguments may be unbound and are populated by returned tuples (a pre-bound out argument acts as a unification constraint). The compiler statically rejects unbound variables in in/inout positions and treats out positions as produced bindings. The runtime repeats the input-groundness check, including for programs constructed without the compiler. Argument type expressions accept recursively parameterized list(Type) forms such as list(list(string)). Omitting mode preserves legacy behavior through any modes. Purity/determinism declarations are still descriptive and are not yet enforced.
 
 ## 5. Type declarations and static checking
 
@@ -88,11 +90,11 @@ Predicate signatures may be declared using:
 :- predicate_type(morphology, [string, atom, number]).
 ~~~
 
-Supported types include any, term, atom, string, number, integer, float, boolean, list, and recursively parameterized list types such as list(string) and list(list(integer)). Type constraints propagate through rule variables. Runtime fact insertion, derived tuples, and foreign-predicate result tuples are checked against declared predicate signatures.
+Supported types include any, term, atom, string, number, integer, float, boolean, list, and recursively parameterized list types such as list(string) and list(list(integer)). Predicate signatures may also contain scoped type variables, for example predicate_type(pair, [T, T]) or predicate_type(wrapped, [T, list(T)]). Each predicate use instantiates its signature variables freshly, then unifies repeated variables across that signature's arguments and across shared rule variables. This provides rank-one parametric polymorphism for predicate declarations, including nested list types. Runtime fact insertion, derived tuples, and foreign-predicate result tuples are checked against declared predicate signatures with the same per-tuple type-variable unification.
 
 The initial type checker validates declared predicate arities and argument types, checks constant facts and rule-head terms against signatures, tracks variable type constraints within a rule, and checks numeric arithmetic expressions, declared foreign-function argument/return types, and relational foreign-predicate argument types.
 
-Undeclared application predicates remain dynamically typed. Full polymorphism, parametric types beyond lists, recursive type inference across arbitrary predicate boundaries, argument modes for relational FFI, and asynchronous foreign predicates remain future work.
+Undeclared application predicates remain dynamically typed. Higher-rank polymorphism, type constructors beyond lists, global type inference across arbitrary predicate boundaries, and asynchronous foreign predicates remain future work. Relational FFI argument modes are described in section 4.
 
 ## 6. Built-in predicate interface
 
@@ -133,7 +135,8 @@ The fixpoint engine integrates scoring through derived relations:
 
 - candidate/1 — candidate terms to rank;
 - evidence/7 — candidate, evidence ID, feature, rule weight, feature value, input reliability, explicit provenance list;
-- evidence/8 — the same fields plus an explicit correlation-group identifier for evidence known to share a dependent source/model family;
+- evidence/8 — the same fields plus an explicit correlation-group identifier; this preserves legacy full-correlation suppression;
+- evidence/9 — evidence/8 plus a numeric correlation coefficient in [0, 1], used for partial correlation shrinkage;
 - optional prior/2 — candidate and prior score;
 - optional allowed/2 — candidate and hard true/false constraint.
 
@@ -157,7 +160,9 @@ Call FixpointEngine.rankCandidates({ candidates: "candidate/1", evidence: "evide
 
 The Datalog program decides which contextual evidence applies; the weighted runtime performs the agreed aggregation. Alternative proof paths for one evidence tuple are treated as alternative justifications, not as independent evidence: the runtime chooses one deterministic canonical support and counts the evidence ID once.
 
-Evidence correlation is conservative and explicit. Duplicate evidence IDs, identical non-empty provenance sets, and repeated explicit correlation groups are suppressed. Partial provenance overlap alone does not suppress an item, because two rules may share an upstream fact while still contributing distinct information. If the application knows that two signals are dependent (for example, outputs from the same model family), it should assign them the same correlation group. The correlation-group field is optional in evidence/8; evidence/7 remains supported.
+Evidence correlation is conservative and explicit. Duplicate evidence IDs and identical non-empty provenance sets are suppressed. A correlation group with coefficient 1 retains only its first evidence item for backward compatibility; coefficients below 1 retain all unique items and discount their aggregate contribution. Partial provenance overlap alone does not suppress an item, because two rules may share an upstream fact while still contributing distinct information. If the application knows that signals share a source or model family, it can assign them a common group and an estimated coefficient. The group is optional in evidence/8 and evidence/9; evidence/7 remains supported.
+
+The runtime also exports estimatePairwiseCorrelations(samples, options) and estimateCorrelationGroups(estimates, minCorrelation). Samples contain a unique sampleId and a map of numeric signal values. Pairwise Pearson correlations use pairwise-complete observations, skip pairs below minSamples or with zero variance, clip negative estimates to zero for this positive-dependence discount model, and shrink estimates toward zero by n/(n + shrinkage). The grouping helper builds deterministic complete-link groups: every pair in a group must meet the requested threshold. Each group receives the mean of its within-group pairwise estimates, making the common coefficient assumption explicit rather than grouping a merely transitive correlation chain. Use independent held-out examples for this calibration; do not estimate correlation on the same examples used to fit or tune the underlying models. The result is an empirical coefficient suggestion, not a calibrated covariance matrix.
 
 ### 7.3 Separate kinds of weights and confidence
 
@@ -183,7 +188,7 @@ The fixpoint engine stores source-fact provenance and multiple proof supports fo
 
 The engine bounds the number of supports retained per fact (configurable through maxProofsPerFact; default 128) to control combinatorial growth. Identical support sets are de-duplicated. The weighted candidate API combines explicit evidence provenance with automatically tracked proof supports, so distinct derivations can contribute while repeated/correlated sources can be suppressed.
 
-This is conservative provenance: it records sets of source facts, not full proof trees, rule IDs, temporal validity, or algebraic provenance polynomials. The current model does not infer statistical dependence from arbitrary partially overlapping proof sets. Applications must supply explicit correlation groups when that dependence is known; learned correlation coefficients and full algebraic provenance remain future improvements.
+This is conservative provenance: it records sets of source facts, not full proof trees, rule IDs, temporal validity, or algebraic provenance polynomials. The current model does not infer statistical dependence from arbitrary partially overlapping proof sets. Applications may supply an explicit correlation group and a coefficient in evidence/9. For a group with n accepted signals and common pairwise coefficient rho in [0, 1), the current shrinkage estimator adds sum(contribution_i) / (1 + rho * (n - 1)); rho=0 leaves the group additive, while rho=1 preserves evidence/8's legacy behavior of retaining the first signal only. Conflicting coefficients within one group are rejected. This is a practical exchangeable-correlation approximation, not a learned covariance matrix; estimating coefficients from held-out data and richer provenance algebra remain future improvements.
 
 Positive recursive cycles terminate when no new tuples or proof supports are derived, subject to configurable iteration, fact, and proof limits.
 
@@ -193,14 +198,15 @@ The fixpoint engine maintains per-predicate, per-argument hash indexes. Bound ar
 
 Positive recursive rules use semi-naive evaluation. The engine separates extensional relations (which remain fully available) from derived predicates, evaluates non-recursive seed rules once per stratum, and evaluates recursive rule variants with one recursive body occurrence bound to the current delta. Earlier recursive occurrences read the previous relation snapshot; later occurrences read the full accumulated relation. Selectivity planning may reorder positive joins while preserving the per-goal delta source. The runtime exposes iterations, rule variants, candidate fact visits, and new fact/proof counts through lastEvaluationStats. Proof-support changes are also propagated through tuple deltas so provenance is not silently lost.
 
-For contiguous pure positive relation calls, the runtime chooses the relation with the smallest estimated candidate set first. explainQueryPlan() exposes the initial planned order. Negation, arithmetic, unification, comparisons, foreign predicates, and mode-sensitive built-ins remain ordering barriers.
+For contiguous pure positive relation calls, the runtime chooses the relation with the smallest estimated candidate set first. Compiled rules use generated join-selection kernels that make the same choice dynamically at each continuation using current bindings and delta status; uncompiled queries use the generic planner. explainQueryPlan() exposes the initial planned order. Negation, arithmetic, unification, comparisons, foreign predicates, and mode-sensitive built-ins remain ordering barriers. lastEvaluationStats includes compiledJoinEvaluations, compiledBodyEvaluations, and compiledBodyMatches so generated projection, join-selection, and tuple-matcher use can be verified.
 
 applyChanges() supports inserting and retracting external base facts:
 - For positive programs, insertions update the base relation/index and run semi-naive evaluation from only the inserted tuples. Newly derived tuples and proof supports form subsequent deltas.
 - For positive programs, deletions remove proof supports containing the deleted base-fact provenance token. A derived tuple is retained while at least one independent support remains; tuples with no remaining support are removed from relation indexes. Since provenance is propagated through every positive derivation, affected downstream supports can be invalidated without rebuilding the entire closure.
-- If the program contains stratified negation, any effective update currently falls back to a full rebuild. This is necessary because changing a fact can change whether a negated condition succeeds and may require both retracting and newly deriving conclusions.
+- For insertion-only updates to programs with stratified negation, each successful ground negated call registers its absence token against every proof support that depends on it. Inserting the matching ground tuple invalidates only those registered supports; because the absence token propagates through downstream provenance, dependent conclusions are retracted transitively while alternative supports remain. Inserted tuples also enter the ordinary positive delta pipeline.
+- If a changed fact is deleted while the program contains stratified negation, the engine still computes the reverse dependency closure, refreshes changed extensional relations, clears only affected derived relations, restores their base tuples, and recomputes affected rules in stratum order. This is needed because a deletion can make a previously false negated condition succeed and create new tuples; tuple-level generation of newly enabled absence proofs remains future work.
 
-Incremental update maintenance is therefore implemented for positive programs, including recursive insertion and proof-aware deletion. Dependency-directed recomputation for programs containing negation, more compact provenance indexes, and lower-memory truth maintenance remain future work.
+Incremental maintenance therefore covers positive programs through semi-naive insertion and proof-aware deletion, stratified-negation insertions through exact absence-watcher invalidation, and stratified-negation deletions through dependency-directed affected-subgraph recomputation. More compact provenance indexes and lower-memory truth maintenance remain future work.
 ## 10. Core language features — planned
 
 - typed predicates and terms;
@@ -219,14 +225,14 @@ The project defines a Datalog dialect, not a complete implementation of Prolog.
 
 The top-down reference interpreter and bottom-up fixpoint engine provide complementary semantic checks. Generated modules are tested by importing them and executing queries through the runtime.
 
-Tests currently cover parsing, safety and type errors, parameterized list types, runtime type validation, unification, rule evaluation, positive recursion, stratified negation, provenance propagation, proof limits, weighted candidate ranking, indexes and join planning, semi-naive recursive evaluation (including multi-recursive joins), update correctness under negation, numeric and relational FFI, executable module generation, specialized rule-head kernels, and the browser-safe runtime entrypoint.
+Tests currently cover parsing, safety and type errors, nested list types, scoped parametric type unification, runtime type validation, unification, rule evaluation, positive recursion, stratified negation, provenance propagation and exact absence-watcher invalidation, proof limits, weighted candidate ranking with partial correlation and held-out correlation estimation, indexes and dynamic join planning, semi-naive recursive evaluation (including multi-recursive joins), dependency-directed negation-deletion updates, numeric and relational FFI modes, executable module generation, specialized head/body projections, tuple matchers and join-selection kernels, and the browser-safe runtime entrypoint.
 
 ## 12. Open questions
 
-1. Argument modes and richer type schemas for relational foreign predicates.
-2. Full proof trees and formal correlation semantics for overlapping evidence.
-3. Dependency-directed incremental maintenance for stratified-negation programs and lower-memory truth maintenance.
-4. Specialized JavaScript body and join code generation.
+1. Higher-rank type schemas, type constructors beyond lists, and asynchronous foreign predicates.
+2. Full proof trees and calibrated multivariate covariance/provenance models for overlapping evidence.
+3. Tuple-level generation of newly enabled absence proofs after negated-fact deletions, plus lower-memory truth maintenance.
+4. Fully fused JavaScript join loops and cost-specialized index probes.
 5. Weighted recursion beyond set-valued relations and evidence aggregation.
 6. Async and nondeterministic foreign functions/predicates.
 7. Incremental index maintenance and join-planner cost models.

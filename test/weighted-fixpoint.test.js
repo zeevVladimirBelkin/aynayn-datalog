@@ -40,7 +40,7 @@ test("weighted query applies hard constraints independently of evidence strength
 test("rejects malformed evidence relation tuples and unknown candidate references", () => {
   assert.throws(() => evaluateFixpoint("candidate(a). evidence(a, id).").rankCandidates({
     candidates: "candidate/1", evidence: "evidence/2"
-  }), /arity 7 or 8/);
+  }), /arity 7, 8 or 9/);
   assert.throws(() => evaluateFixpoint("candidate(a). evidence(b, id, f, 1, 1, 1, []).").rankCandidates({
     candidates: "candidate/1", evidence: "evidence/7"
   }), /unknown candidate/);
@@ -58,6 +58,12 @@ test("counts alternative derivations of one evidence tuple only once", () => {
   });
   assert.equal(result.score, 1);
   assert.deepEqual(result.evidenceIds, ["shared_signal"]);
+});
+
+test("accepts partial correlation coefficients in evidence/9", () => {
+  const engine = evaluateFixpoint("candidate(a). evidence(a, first, model, 2, 1, 1, [], ensemble, 0.5). evidence(a, second, model, 3, 1, 1, [], ensemble, 0.5).");
+  const [result] = engine.rankCandidates({ candidates: "candidate/1", evidence: "evidence/9" });
+  assert.ok(Math.abs(result.score - (5 / 1.5)) < 1e-12);
 });
 
 test("accepts explicit correlation groups in evidence/8", () => {

@@ -45,6 +45,25 @@ test("loads and executes a nondeterministic relational foreign predicate", async
   assert.ok(proofs.every((proof) => proof.provenance.some((source) => source.startsWith("ffi:token_variants/2:"))));
 });
 
+test("enforces declared foreign predicate input and output modes", async () => {
+  const program = parse(`
+    :- foreign_module(morphology).
+    :- foreign_predicate(morphology, normalize, [string, string], [pure, mode([in, out])]).
+    source("word").
+    result(Output) :- source(Input), normalize(Input, Output).
+  `);
+  const { readForeignPredicateDeclarations } = await import("../dist/ffi.js");
+  const [declaration] = readForeignPredicateDeclarations(program);
+  assert.deepEqual(declaration.argumentModes, ["in", "out"]);
+  const registry = new Map([["normalize/2", (args) => [[args[0], { kind: "string", value: "WORD" }]]]]);
+  const engine = new FixpointEngine(program, { foreignPredicates: registry, foreignPredicateModes: new Map([["normalize/2", declaration.argumentModes]]) });
+  assert.equal(engine.query("result(Output)")[0].bindings.Output.value, "WORD");
+
+  const unsafe = parse(`:- foreign_module(morphology). :- foreign_predicate(morphology, normalize, [string, string], [pure, mode([in, out])]). result(X) :- normalize(X, Y).`);
+  const unsafeEngine = new FixpointEngine(unsafe, { foreignPredicates: registry, foreignPredicateModes: new Map([["normalize/2", declaration.argumentModes]]) });
+  assert.throws(() => unsafeEngine.query("result(X)"), /argument 1 to be ground/);
+});
+
 test("rejects foreign predicates whose logical module is undeclared", async () => {
   const program = parse(":- foreign_predicate(missing, lookup, [string], [pure]).");
   const { readForeignPredicateDeclarations } = await import("../dist/ffi.js");
@@ -59,5 +78,14 @@ test("validates values returned by relational foreign predicates", () => {
   `);
   const invalid = new Map([["normalize/2", (args) => [[args[0], { kind: "number", value: 7 }]]]]);
   const engine = new FixpointEngine(program, { foreignPredicates: invalid });
-  assert.throws(() => engine.query("result(Output)"), /expected string, got integer/i);
+  assert.throws(() => engine.query("result(Output)"), /incompatible types: (string and integer|integer and string)/i);
+});
+test("supports recursively parameterized foreign predicate argument types", async () => {
+  const program = parse(":- foreign_module(morphology). :- foreign_predicate(morphology, join_tokens, [list(list(string)), string], [pure, mode([in, out])]). source([[\"one\", \"two\"], [\"three\"]]). result(Output) :- source(Tokens), join_tokens(Tokens, Output).");
+  const { readForeignPredicateDeclarations } = await import("../dist/ffi.js");
+  const [declaration] = readForeignPredicateDeclarations(program);
+  assert.deepEqual(declaration.argumentTypes, ["list(list(string))", "string"]);
+  const registry = new Map([["join_tokens/2", (args) => [[args[0], { kind: "string", value: "one two three" }]]]]);
+  const engine = new FixpointEngine(program, { foreignPredicates: registry, foreignPredicateModes: new Map([["join_tokens/2", declaration.argumentModes]]) });
+  assert.equal(engine.query("result(Output)")[0].bindings.Output.value, "one two three");
 });

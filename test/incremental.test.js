@@ -53,7 +53,7 @@ test("validates a batch before mutating the engine", () => {
   `));
   assert.deepEqual(engine.query("eligible(X)").map((item) => item.bindings.X.value), ["a"]);
   const update = engine.applyChanges({ insert: [{ predicate: "blocked", args: [atom("a")] }] });
-  assert.equal(update.recomputed, "full");
+  assert.equal(update.recomputed, "tuple-directed");
   assert.deepEqual(engine.query("eligible(X)"), []);
 });
 
@@ -64,7 +64,7 @@ test("validates parameterized predicate types on external fact updates", () => {
   `));
   assert.throws(() => engine.applyChanges({
     insert: [{ predicate: "words", args: [{ kind: "list", items: [{ kind: "string", value: "beta" }, { kind: "number", value: 42 }] }] }]
-  }), /expected string, got integer/i);
+  }), /incompatible types: (string and integer|integer and string)/i);
   assert.deepEqual(engine.query("words(X)").map((item) => item.bindings.X.items[0].value), ["alpha"]);
 });
 
@@ -119,4 +119,38 @@ test("removes deleted tuples from positional indexes", () => {
   engine.applyChanges({ delete: [{ predicate: "edge", args: [atom("a"), atom("b")] }] });
   assert.equal(engine.query("edge(a, b)").length, 0);
   assert.equal(engine.query("edge(a, c)").length, 1);
+});
+test("recomputes only the dependency closure for stratified-negation updates", () => {
+  const engine = new FixpointEngine(parse("person(a). person(b). blocked(b). hidden(b). eligible(X) :- person(X), not blocked(X). visible(X) :- eligible(X), not hidden(X). unrelated(X) :- person(X), not hidden(X)."));
+  assert.deepEqual(engine.query("visible(X)").map((item) => item.bindings.X.value), ["a"]);
+  assert.deepEqual(engine.query("unrelated(X)").map((item) => item.bindings.X.value), ["a"]);
+  const inserted = engine.applyChanges({ insert: [{ predicate: "blocked", args: [atom("a")] }] });
+  assert.equal(inserted.recomputed, "tuple-directed");
+  assert.deepEqual(engine.query("visible(X)"), []);
+  assert.deepEqual(engine.query("unrelated(X)").map((item) => item.bindings.X.value), ["a"]);
+  const deleted = engine.applyChanges({ delete: [{ predicate: "blocked", args: [atom("a")] }] });
+  assert.equal(deleted.recomputed, "dependency-directed");
+  assert.deepEqual(engine.query("visible(X)").map((item) => item.bindings.X.value), ["a"]);
+});
+test("invalidates only proofs watching an inserted ground negated tuple", () => {
+  const engine = new FixpointEngine(parse("person(a). person(b). blocked(b). approved(a). eligible(X) :- person(X), not blocked(X). visible(X) :- eligible(X). eligible(a) :- approved(a)."));
+  assert.deepEqual(engine.query("visible(X)").map((item) => item.bindings.X.value), ["a"]);
+  const update = engine.applyChanges({ insert: [{ predicate: "blocked", args: [atom("a")] }] });
+  assert.equal(update.recomputed, "tuple-directed");
+  assert.deepEqual(engine.query("visible(X)").map((item) => item.bindings.X.value), ["a"]);
+  const supports = engine.queryWithProvenance("eligible(a)");
+  assert.ok(supports.some((item) => item.provenance.some((source) => source.startsWith("input:approved/1:"))));
+  assert.ok(supports.every((item) => !item.provenance.some((source) => source.includes("absence:"))));
+});
+
+
+test("invalidates absence watchers when an inserted fact is derived indirectly", () => {
+  const engine = new FixpointEngine(parse("person(a). trigger(a). blocked(X) :- trigger(X). eligible(X) :- person(X), not blocked(X)."));
+  assert.deepEqual(engine.query("eligible(X)"), []);
+  const inserted = engine.applyChanges({ delete: [{ predicate: "trigger", args: [atom("a")] }] });
+  assert.equal(inserted.recomputed, "dependency-directed");
+  assert.deepEqual(engine.query("eligible(X)").map((item) => item.bindings.X.value), ["a"]);
+  const added = engine.applyChanges({ insert: [{ predicate: "trigger", args: [atom("a")] }] });
+  assert.equal(added.recomputed, "tuple-directed");
+  assert.deepEqual(engine.query("eligible(X)"), []);
 });
