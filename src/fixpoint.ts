@@ -25,9 +25,6 @@ export interface FixpointEvaluationStats {
   readonly candidateFactsExamined: number;
   readonly newFactsOrProofs: number;
   readonly compiledHeadEvaluations: number;
-  readonly compiledBodyEvaluations: number;
-  readonly compiledJoinEvaluations: number;
-  readonly compiledBodyMatches: number;
 }
 type RelationRows = ReadonlyMap<string,readonly Term[]>;
 type GoalRelationOverrides = ReadonlyMap<Goal,RelationRows>;
@@ -38,9 +35,6 @@ export interface FixpointOptions {
   readonly foreignFunctions?: ReadonlyMap<string, (...args: unknown[]) => unknown>;
   readonly foreignPredicates?: ReadonlyMap<string, ForeignPredicate>;
   readonly foreignPredicateModes?: ReadonlyMap<string, readonly ForeignArgumentMode[]>;
-  readonly bodyEvaluators?: ReadonlyMap<Goal, (substitution:Substitution,reifyTerm:(term:Term,substitution:Substitution)=>Term)=>readonly Term[]>;
-  readonly bodyMatchers?: ReadonlyMap<Goal, (args:readonly Term[],tuple:readonly Term[],substitution:Substitution)=>Substitution|null>;
-  readonly joinEvaluators?: ReadonlyMap<Goal, (goals:readonly Goal[],estimate:(goal:Extract<Goal,{kind:"call"}>)=>number,isDelta:(goal:Goal)=>boolean)=>number>;
   readonly headEvaluators?: ReadonlyMap<number, (substitution:Substitution,reifyTerm:(term:Term,substitution:Substitution)=>Term)=>readonly Term[]>;
 }
 interface ProofState {
@@ -132,9 +126,6 @@ export class FixpointEngine {
   private readonly foreignFunctions:ReadonlyMap<string,(...args:unknown[])=>unknown>;
   private readonly foreignPredicates:ReadonlyMap<string,ForeignPredicate>;
   private readonly foreignPredicateModes:NonNullable<FixpointOptions["foreignPredicateModes"]>;
-  private readonly bodyEvaluators:NonNullable<FixpointOptions["bodyEvaluators"]>;
-  private readonly bodyMatchers:NonNullable<FixpointOptions["bodyMatchers"]>;
-  private readonly joinEvaluators:NonNullable<FixpointOptions["joinEvaluators"]>;
   private readonly headEvaluators:NonNullable<FixpointOptions["headEvaluators"]>;
   private readonly predicateTypes:PredicateTypeSignatures;
   private readonly rules:readonly Clause[];
@@ -143,11 +134,11 @@ export class FixpointEngine {
   private readonly hasComplexNegation:boolean;
   private evaluated=false;
   private collectingStats=false;
-  private stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,compiledBodyEvaluations:0,compiledJoinEvaluations:0,compiledBodyMatches:0};
+  private stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
   constructor(private readonly program:Program,options:FixpointOptions={}){
     this.maxIterations=options.maxIterations??1000;this.maxFacts=options.maxFacts??100000;
     this.maxProofsPerFact=options.maxProofsPerFact??128;
-    this.foreignFunctions=options.foreignFunctions??new Map();this.foreignPredicates=options.foreignPredicates??new Map();this.foreignPredicateModes=options.foreignPredicateModes??new Map();this.bodyEvaluators=options.bodyEvaluators??new Map();this.bodyMatchers=options.bodyMatchers??new Map();this.joinEvaluators=options.joinEvaluators??new Map();this.headEvaluators=options.headEvaluators??new Map();this.strata=computeStrata(program);
+    this.foreignFunctions=options.foreignFunctions??new Map();this.foreignPredicates=options.foreignPredicates??new Map();this.foreignPredicateModes=options.foreignPredicateModes??new Map();this.headEvaluators=options.headEvaluators??new Map();this.strata=computeStrata(program);
     this.predicateTypes=readPredicateTypeSignatures(program);
     this.rules=program.clauses.filter((x)=>x.body.length>0);
     this.derivedPredicates=new Set(this.rules.map((rule)=>key(rule.head)));
@@ -191,7 +182,7 @@ export class FixpointEngine {
       return {inserted,retracted,recomputed:"dependency-directed"};
     }
     if(insertedFacts.length&&this.hasNegation){
-      this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,compiledBodyEvaluations:0,compiledJoinEvaluations:0,compiledBodyMatches:0};
+      this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
       const delta=new Map<string,Map<string,readonly Term[]>>();
       for(const fact of insertedFacts){
         const relation=fact.predicate+"/"+fact.args.length,id=JSON.stringify(fact.args);
@@ -244,7 +235,7 @@ export class FixpointEngine {
         for(const [proofId,provenance] of [...supports])if(provenance.some((source)=>removed.has(source)))this.removeProofSupport(predicate,tupleId,proofId);
       }
     }
-    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,compiledBodyEvaluations:0,compiledJoinEvaluations:0,compiledBodyMatches:0};
+    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
   }
   private removeRelationTuple(predicate:string,tupleId:string):void{
     const rows=this.relations.get(predicate),tuple=rows?.get(tupleId);
@@ -294,7 +285,7 @@ export class FixpointEngine {
       this.proofs.delete(predicate);
       for(const [id,tuple] of this.baseFacts.get(predicate)??[])this.addFact(tuple,predicate,["input:"+predicate+":"+id]);
     }
-    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,compiledBodyEvaluations:0,compiledJoinEvaluations:0,compiledBodyMatches:0};
+    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
     this.collectingStats=true;
     const maxStratum=Math.max(0,...this.strata.values());
     for(let stratum=0;stratum<=maxStratum;stratum++){
@@ -333,7 +324,7 @@ export class FixpointEngine {
     return current;
   }
   private evaluateIncremental(initialDelta:Map<string,Map<string,readonly Term[]>>):void{
-    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,compiledBodyEvaluations:0,compiledJoinEvaluations:0,compiledBodyMatches:0};
+    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
     this.collectingStats=true;
     const maxStratum=Math.max(0,...this.strata.values());
     for(let stratum=0;stratum<=maxStratum;stratum++){
@@ -364,7 +355,7 @@ export class FixpointEngine {
   get lastEvaluationStats():FixpointEvaluationStats{return {...this.stats};}
   evaluate():ReadonlyMap<string,readonly (readonly Term[])[]>{
     if(!this.evaluated){
-      this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,compiledBodyEvaluations:0,compiledJoinEvaluations:0,compiledBodyMatches:0};
+      this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
       this.collectingStats=true;
       const maxStratum=Math.max(0,...this.strata.values());
       for(let stratum=0;stratum<=maxStratum;stratum++){
@@ -605,14 +596,13 @@ export class FixpointEngine {
     });
     return smallest??relation.size;
   }
-  private candidateTuples(
+  private *candidateTuples(
     predicateKey:string,
     args:readonly Term[],
     substitution:Substitution,
     sourceRows?:RelationRows
-  ):readonly (readonly Term[])[]{
+  ):IterableIterator<readonly Term[]>{
     if(sourceRows){
-      const result:(readonly Term[])[]=[];
       for(const tuple of sourceRows.values()){
         if(this.collectingStats)this.stats.candidateFactsExamined++;
         let matches=true;
@@ -620,12 +610,12 @@ export class FixpointEngine {
           const value=reify(args[position]!,substitution);
           if(isGround(value,new Map())&&termKey(value)!==termKey(tuple[position]!)){matches=false;break;}
         }
-        if(matches)result.push(tuple);
+        if(matches)yield tuple;
       }
-      return result;
+      return;
     }
     const relation=this.relations.get(predicateKey);
-    if(!relation)return [];
+    if(!relation)return;
     const relationIndexes=this.indexes.get(predicateKey);
     let selected:Set<string>|undefined;
     args.forEach((arg,position)=>{
@@ -634,9 +624,9 @@ export class FixpointEngine {
       const ids=relationIndexes?.get(position)?.get(termKey(value))??new Set<string>();
       if(selected===undefined||ids.size<selected.size)selected=ids;
     });
-    const ids=selected??new Set(relation.keys());
-    if(this.collectingStats)this.stats.candidateFactsExamined+=ids.size;
-    return [...ids].map((id)=>relation.get(id)!).filter(Boolean);
+    const ids:Iterable<string>=selected??relation.keys();
+    if(this.collectingStats)this.stats.candidateFactsExamined+=selected?.size??relation.size;
+    for(const id of ids){const tuple=relation.get(id);if(tuple)yield tuple;}
   }
   explainQueryPlan(goalSource:string):readonly string[]{
     this.evaluate();
@@ -652,32 +642,29 @@ export class FixpointEngine {
       planned.splice(start,segment.length,...segment);start=end;
     }
     return planned.map((goal)=>goal.kind==="call"?key(goal.predicate):goal.kind);
-  }  private *solveProofGoals(goals:readonly Goal[],state:ProofState,depth:number,relationOverrides?:GoalRelationOverrides):Iterable<ProofState>{
+  }  private *solveProofGoals(goals:readonly Goal[],state:ProofState,depth:number,relationOverrides?:GoalRelationOverrides,remainingMask?:number):Iterable<ProofState>{
     if(depth>512)throw new Error("Maximum query goal depth exceeded");
-    if(!goals.length){yield state;return;}
-    if(!goals.length)return;
+    const useMask=goals.length<=30;
+    const activeMask=useMask?(remainingMask??((1<<goals.length)-1)):0;
+    if(useMask?activeMask===0:goals.length===0){yield state;return;}
     let goalIndex=0;
-    if(goals[0]!.kind==="call" && !["member/2","true/0","fail/0"].includes(key(goals[0]!.predicate)) && !this.foreignPredicates.has(key(goals[0]!.predicate))){
-      const compiledJoin=this.joinEvaluators.get(goals[0]!);
-      if(compiledJoin){
-        this.stats.compiledJoinEvaluations++;
-        goalIndex=compiledJoin(goals,(candidate)=>this.estimateCall(candidate.predicate,state.substitution,relationOverrides?.get(candidate)),(candidate)=>Boolean(relationOverrides?.has(candidate)));
-      } else {
-      let best=this.estimateCall(goals[0]!.predicate,state.substitution,relationOverrides?.get(goals[0]!)),bestIsDelta=Boolean(relationOverrides?.has(goals[0]!)),limit=0;
-      for(let i=1;i<goals.length;i++){
+    if(useMask)while((activeMask&(1<<goalIndex))===0)goalIndex++;
+    if(goals[goalIndex]!.kind==="call" && !["member/2","true/0","fail/0"].includes(key((goals[goalIndex] as Extract<Goal,{kind:"call"}>).predicate)) && !this.foreignPredicates.has(key((goals[goalIndex] as Extract<Goal,{kind:"call"}>).predicate))){
+      const first=goals[goalIndex] as Extract<Goal,{kind:"call"}>;
+      let best=this.estimateCall(first.predicate,state.substitution,relationOverrides?.get(first)),bestIsDelta=Boolean(relationOverrides?.has(first));
+      for(let i=goalIndex+1;i<goals.length;i++){
+        if(useMask&&(activeMask&(1<<i))===0)continue;
         const candidate=goals[i]!;
         if(candidate.kind!=="call" || ["member/2","true/0","fail/0"].includes(key(candidate.predicate)) || this.foreignPredicates.has(key(candidate.predicate)))break;
-        limit=i;
         const isDelta=Boolean(relationOverrides?.has(candidate));
         const estimate=this.estimateCall(candidate.predicate,state.substitution,relationOverrides?.get(candidate));
         if(estimate<best||(estimate===best&&isDelta&&!bestIsDelta)){best=estimate;bestIsDelta=isDelta;goalIndex=i;}
       }
-      void limit;
-      }
     }
     const goal=goals[goalIndex];if(!goal)return;
-    const rest=[...goals.slice(0,goalIndex),...goals.slice(goalIndex+1)];
-    const continueWith=(next:ProofState)=>this.solveProofGoals(rest,next,depth,relationOverrides);
+    const nextMask=useMask?activeMask&~(1<<goalIndex):0;
+    const rest=useMask?goals:[...goals.slice(0,goalIndex),...goals.slice(goalIndex+1)];
+    const continueWith=(next:ProofState)=>useMask?this.solveProofGoals(goals,next,depth,relationOverrides,nextMask):this.solveProofGoals(rest,next,depth,relationOverrides);
     if(goal.kind==="unify"){
       const next=unify(goal.left,goal.right,state.substitution);if(next)yield* continueWith({...state,substitution:next});return;
     }
@@ -709,9 +696,7 @@ export class FixpointEngine {
     if(k==="fail/0")return;
     const foreignPredicate=this.foreignPredicates.get(k);
     if(foreignPredicate){
-      const bodyEvaluator=this.bodyEvaluators.get(goal);
-      if(bodyEvaluator)this.stats.compiledBodyEvaluations++;
-      const resolvedArgs=bodyEvaluator?bodyEvaluator(state.substitution,reify):predicate.args.map((arg)=>reify(arg,state.substitution));
+      const resolvedArgs=predicate.args.map((arg)=>reify(arg,state.substitution));
       const modes=this.foreignPredicateModes.get(k)??[];
       for(let index=0;index<modes.length;index++)if((modes[index]==="in"||modes[index]==="inout")&&!isGround(resolvedArgs[index]!,new Map()))throw new Error("Foreign predicate "+k+" requires argument "+(index+1)+" to be ground ("+modes[index]+")");
       for(const row of foreignPredicate(resolvedArgs)){
@@ -726,18 +711,14 @@ export class FixpointEngine {
       }
       return;
     }
-    const bodyEvaluator=this.bodyEvaluators.get(goal);
-    if(bodyEvaluator)this.stats.compiledBodyEvaluations++;
-    const projectedArgs=bodyEvaluator?bodyEvaluator(state.substitution,reify):predicate.args.map((arg)=>reify(arg,state.substitution));
+    const projectedArgs=predicate.args.map((arg)=>reify(arg,state.substitution));
     if(k==="member/2"){
       const list=projectedArgs[1]!;if(list.kind!=="list")throw new Error("member/2 expects a list");
       for(const item of list.items){const next=unify(projectedArgs[0]!,item,state.substitution);if(next)yield* continueWith({...state,substitution:next});}return;
     }
-    const bodyMatcher=this.bodyMatchers.get(goal);
     for(const tuple of this.candidateTuples(k,projectedArgs,state.substitution,relationOverrides?.get(goal))){
-      let next:Substitution|null;
-      if(bodyMatcher){this.stats.compiledBodyMatches++;next=bodyMatcher(projectedArgs,tuple,state.substitution);}
-      else {next=new Map(state.substitution);for(let i=0;i<projectedArgs.length&&next;i++)next=unify(projectedArgs[i]!,tuple[i]!,next);}
+      let next:Substitution|null=new Map(state.substitution);
+      for(let i=0;i<projectedArgs.length&&next;i++)next=unify(projectedArgs[i]!,tuple[i]!,next);
       if(!next)continue;
       const tupleId=JSON.stringify(tuple),supports=this.proofs.get(k)?.get(tupleId);
       for(const support of supports?.values()??[[]]){

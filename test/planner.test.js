@@ -23,3 +23,11 @@ test("preserves results when join order changes across multiple bound columns", 
   const engine = evaluateFixpoint(source);
   assert.deepEqual(engine.query("result(X, Y)").map((item) => [item.bindings.X.value, item.bindings.Y.value]), [["a", 2], ["b", 3]]);
 });
+test("uses allocation-free goal masks up to 30 goals and preserves the fallback for longer rules", () => {
+  for (const count of [30, 31]) {
+    const facts = Array.from({ length: count }, (_, index) => `flag${index}(a).`).join("\n");
+    const body = Array.from({ length: count }, (_, index) => `flag${index}(X)`).join(", ");
+    const engine = evaluateFixpoint(`${facts}\nall_flags(X) :- ${body}.`);
+    assert.deepEqual(engine.query("all_flags(X)").map((item) => item.bindings.X.value), ["a"]);
+  }
+});

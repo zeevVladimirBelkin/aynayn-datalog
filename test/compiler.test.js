@@ -23,10 +23,7 @@ test("builds a structured IR and emits an executable module with FFI bindings", 
   assert.match(output, /import \{ FixpointEngine as __FixpointEngine \}/);
   assert.match(output, /vowel_confidence\/2/);
   assert.match(output, /__headEvaluators/);
-  assert.match(output, /__bodyEvaluators/);
-  assert.match(output, /__bodyMatchers/);
-  assert.match(output, /__joinEvaluators/);
-  assert.match(output, /joinEvaluators: __joinEvaluators/);
+  assert.doesNotMatch(output, /__bodyEvaluators|__bodyMatchers|__joinEvaluators/);
   assert.match(output, /foreignPredicateModes: __foreignPredicateModes/);
   assert.match(output, /headEvaluators: __headEvaluators/);
   assert.match(output, /foreignPredicates: __foreignPredicateRegistry/);
@@ -67,12 +64,9 @@ test("generated module creates a working engine with statically imported FFI fun
     assert.equal(results.length, 2);
     assert.ok(results.some((item) => item.bindings.S.value === 0.93));
     assert.ok(engine.lastEvaluationStats.compiledHeadEvaluations > 0);
-    assert.ok(engine.lastEvaluationStats.compiledBodyEvaluations > 0);
-    assert.ok(engine.lastEvaluationStats.compiledBodyMatches > 0);
     const compiledPairs = engine.query("paired(T, U)").map((item) => [item.bindings.T.value, item.bindings.U.value]).sort();
     const referencePairs = new FixpointEngine(parse(source), { foreignFunctions: new Map(Object.entries(generated.foreignFunctions)), foreignPredicates: new Map(Object.entries(generated.foreignPredicates)) }).query("paired(T, U)").map((item) => [item.bindings.T.value, item.bindings.U.value]).sort();
     assert.deepEqual(compiledPairs, referencePairs);
-    assert.ok(engine.lastEvaluationStats.compiledJoinEvaluations > 0);
     const wrapped = engine.query("wrapped(X)")[0].bindings.X;
     assert.equal(wrapped.kind, "compound");
     assert.equal(wrapped.functor, "pair");
