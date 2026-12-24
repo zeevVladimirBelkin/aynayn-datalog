@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { scoreCandidates } from "../dist/weighted.js";
+import { scoreCandidates, estimatePairwiseCorrelations, estimateCorrelationGroups, estimateCorrelationMatrix, correlationMatrixToPairwiseEstimates, correlationMatrixToEvidenceMaps } from "../dist/weighted.js";
 
 test("retains independent evidence with partially overlapping provenance", () => {
   const [result] = scoreCandidates([{
@@ -50,7 +50,6 @@ test("rejects empty correlation group identifiers", () => {
     evidence: [{ id: "e", feature: "f", weight: 1, value: 1, correlationGroup: " " }]
   }]), /Correlation groups must be non-empty/);
 });
-import { estimatePairwiseCorrelations, estimateCorrelationGroups } from "../dist/weighted.js";
 
 test("estimates shrunk pairwise correlations from held-out aligned samples", () => {
   const samples = [
@@ -100,4 +99,71 @@ test("does not combine a merely transitive correlation chain into one exchangeab
   assert.deepEqual(groups[0].signals, ["a", "b"]);
   assert.equal(groups[0].correlation, 0.8);
   assert.throws(() => estimateCorrelationGroups([estimates[0], estimates[0]]), /duplicate pairwise/i);
+});
+
+test("estimates a positive-semidefinite multivariate correlation matrix with listwise missing-data handling", () => {
+  const x = [-3, -2, -1, 1, 2, 3];
+  const z = [1, -2, 1, -1, 2, -1];
+  const samples = x.map((value, index) => ({ sampleId: String(index), signals: { a: value, b: value * 2, c: z[index], constant: 7, sparse: index === 0 ? 1 : null } }));
+  samples.push({ sampleId: "missing", signals: { a: 1, b: 2, c: null, constant: 7 } });
+  const estimate = estimateCorrelationMatrix(samples, { minSamples: 6, shrinkage: 4 });
+  assert.deepEqual(estimate.signals, ["a", "b", "c"]);
+  assert.deepEqual(estimate.excludedSignals, ["constant", "sparse"]);
+  assert.equal(estimate.samples, 6);
+  assert.equal(estimate.excludedSamples, 1);
+  assert.equal(estimate.shrinkage, 0.4);
+  assert.ok(Math.abs(estimate.matrix[0][1] - 0.6) < 1e-12);
+  assert.ok(Math.abs(estimate.matrix[0][2]) < 1e-12);
+  assert.ok(Math.abs(estimate.matrix[1][2]) < 1e-12);
+  const determinant = estimate.matrix[0][0] * (estimate.matrix[1][1] * estimate.matrix[2][2] - estimate.matrix[1][2] * estimate.matrix[2][1]) - estimate.matrix[0][1] * (estimate.matrix[1][0] * estimate.matrix[2][2] - estimate.matrix[1][2] * estimate.matrix[2][0]) + estimate.matrix[0][2] * (estimate.matrix[1][0] * estimate.matrix[2][1] - estimate.matrix[1][1] * estimate.matrix[2][0]);
+  assert.ok(determinant >= -1e-12);
+  const pairs = correlationMatrixToPairwiseEstimates(estimate);
+  assert.equal(pairs.find((pair) => pair.signalA === "a" && pair.signalB === "b").correlation, 0.6);
+  assert.equal(pairs.find((pair) => pair.signalA === "a" && pair.signalB === "b").rawCorrelation, 1);
+  assert.deepEqual(estimateCorrelationGroups(pairs, 0.4).map((group) => group.signals), [["a", "b"]]);
+  const maps = correlationMatrixToEvidenceMaps(estimate);
+  assert.equal(maps.a.b, maps.b.a);
+  assert.throws(() => correlationMatrixToEvidenceMaps({ ...estimate, matrix: [[1, 0.3, 0], [0.2, 1, 0], [0, 0, 1]] }), /symmetric/i);
+  const [scored] = scoreCandidates([{ candidate: "dialect-e", evidence: estimate.signals.map((signal) => ({ id: signal, feature: signal, weight: 1, value: 1, correlationGroup: "matrix", correlations: maps[signal] })) }]);
+  assert.ok(Math.abs(scored.score - (3 / 1.4)) < 1e-12);
+});
+
+test("requires enough complete observations for a multivariate estimate", () => {
+  assert.throws(() => estimateCorrelationMatrix([
+    { sampleId: "1", signals: { a: null, b: 2 } },
+    { sampleId: "2", signals: { a: 2, b: null } },
+    { sampleId: "3", signals: { a: 3, b: 4 } },
+    { sampleId: "4", signals: { a: 4, b: 5 } },
+    { sampleId: "5", signals: { a: 5, b: 6 } }
+  ], { minSamples: 4 }), /insufficient complete-case samples/i);
+});
+
+test("scores non-uniform pairwise dependence and rejects asymmetric matrices", () => {
+  const evidence = [
+    { id: "a", feature: "a", weight: 1, value: 1, correlationGroup: "ensemble", correlations: { b: 0.9, c: -0.5 } },
+    { id: "b", feature: "b", weight: 1, value: 1, correlationGroup: "ensemble", correlations: { a: 0.9, c: 0.1 } },
+    { id: "c", feature: "c", weight: 1, value: 1, correlationGroup: "ensemble", correlations: { a: -0.5, b: 0.1 } }
+  ];
+  const [result] = scoreCandidates([{ candidate: "dialect-e", evidence }]);
+  assert.ok(Math.abs(result.score - 1.8) < 1e-12);
+  assert.deepEqual(result.evidenceIds, ["a", "b", "c"]);
+  assert.throws(() => scoreCandidates([{ candidate: "bad", evidence: [
+    { id: "a", feature: "a", weight: 1, value: 1, correlationGroup: "g", correlations: { b: 0.2 } },
+    { id: "b", feature: "b", weight: 1, value: 1, correlationGroup: "g", correlations: { a: 0.8 } }
+  ] }]), /asymmetric pairwise correlation/i);
+  assert.throws(() => scoreCandidates([{ candidate: "bad", evidence: [
+    { id: "a", feature: "a", weight: 1, value: 1, correlationGroup: "g", correlations: { missing: 0.2 } }
+  ] }]), /unknown evidence correlation target/i);
+});
+test("complete-link clustering preserves the strongest pair before growing larger groups", () => {
+  const estimates = [
+    { signalA: "a", signalB: "b", samples: 10, rawCorrelation: 0.8, correlation: 0.8 },
+    { signalA: "a", signalB: "c", samples: 10, rawCorrelation: 0.75, correlation: 0.75 },
+    { signalA: "b", signalB: "c", samples: 10, rawCorrelation: 0.75, correlation: 0.75 },
+    { signalA: "c", signalB: "d", samples: 10, rawCorrelation: 0.95, correlation: 0.95 },
+    { signalA: "a", signalB: "d", samples: 10, rawCorrelation: 0.2, correlation: 0.2 },
+    { signalA: "b", signalB: "d", samples: 10, rawCorrelation: 0.2, correlation: 0.2 }
+  ];
+  const groups = estimateCorrelationGroups(estimates, 0.7);
+  assert.deepEqual(groups.map((group) => group.signals), [["a", "b"], ["c", "d"]]);
 });

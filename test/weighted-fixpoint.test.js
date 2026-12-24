@@ -40,7 +40,7 @@ test("weighted query applies hard constraints independently of evidence strength
 test("rejects malformed evidence relation tuples and unknown candidate references", () => {
   assert.throws(() => evaluateFixpoint("candidate(a). evidence(a, id).").rankCandidates({
     candidates: "candidate/1", evidence: "evidence/2"
-  }), /arity 7, 8 or 9/);
+  }), /arity 7, 8, 9 or 10/);
   assert.throws(() => evaluateFixpoint("candidate(a). evidence(b, id, f, 1, 1, 1, []).").rankCandidates({
     candidates: "candidate/1", evidence: "evidence/7"
   }), /unknown candidate/);
@@ -78,4 +78,20 @@ test("accepts explicit correlation groups in evidence/8", () => {
   });
   assert.equal(result.score, 6);
   assert.deepEqual(result.evidenceIds, ["model_a", "lexicon"]);
+});
+test("accepts pairwise multivariate correlations in evidence/10", () => {
+  const source = `
+    candidate(c).
+    evidence(c, a, feature_a, 1, 1, 1, [], ensemble, 1, [correlation(b, 0.9), correlation(c, -0.5)]).
+    evidence(c, b, feature_b, 1, 1, 1, [], ensemble, 1, [correlation(a, 0.9), correlation(c, 0.1)]).
+    evidence(c, c, feature_c, 1, 1, 1, [], ensemble, 1, [correlation(a, -0.5), correlation(b, 0.1)]).
+  `;
+  const [result] = evaluateFixpoint(source).rankCandidates({ candidates: "candidate/1", evidence: "evidence/10" });
+  assert.ok(Math.abs(result.score - 1.8) < 1e-12);
+  assert.deepEqual(result.evidenceIds, ["a", "b", "c"]);
+});
+
+test("rejects malformed pairwise correlation entries in evidence/10", () => {
+  const source = "candidate(c). evidence(c, a, f, 1, 1, 1, [], ensemble, 1, [pair(b, 0.5)]).";
+  assert.throws(() => evaluateFixpoint(source).rankCandidates({ candidates: "candidate/1", evidence: "evidence/10" }), /correlation\(EvidenceId, Coefficient\)/i);
 });

@@ -10,3 +10,8 @@ test("parses facts, rules, compounds, variables and lists", () => {
 test("reports malformed clauses with source location", () => {
   assert.throws(() => parse("parent(a, b)"), /Expected \./);
 });
+test("parses signed numeric literals in facts and nested terms", () => {
+  const program = parse("value(-0.5). nested([correlation(a, -1)]).");
+  assert.equal(program.clauses[0].head.args[0].value, -0.5);
+  assert.equal(program.clauses[1].head.args[0].items[0].args[1].value, -1);
+});

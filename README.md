@@ -10,7 +10,8 @@ AynAyn Datalog is a general-purpose declarative rule engine intended for Node.js
 - Top-down reference interpreter with unification, backtracking, and a recursion-depth guard.
 - Bottom-up fixpoint engine with recursive relation evaluation, duplicate-fact suppression, stratified negation, and iteration/fact limits.
 - Automatic source-fact provenance, multiple proof supports, recursive propagation, indexed absence watchers for exact ground negated calls, proof limits, and queryWithProvenance().
-- Log-linear candidate ranking integrated with the fixpoint engine through candidate/1, evidence/7, evidence/8 (full-correlation group) or evidence/9 (explicit correlation coefficient), prior/2 and allowed/2 relations; alternative proofs are counted once, exact provenance sets are de-duplicated, and partial correlation discounts rather than discards dependent evidence.
+- Log-linear candidate ranking integrated with the fixpoint engine through candidate/1, evidence/7–10, prior/2 and allowed/2 relations; evidence/10 carries pairwise multivariate correlations, while alternative proofs are counted once and exact provenance sets are de-duplicated.
+- Held-out pairwise and multivariate correlation estimators, including a listwise-complete, identity-shrunk positive-semidefinite correlation matrix and adapters for weighted evidence scoring.
 - Predicate type declarations through predicate_type/2, nested list types, scoped parametric type variables (for example predicate_type(pair, [T, T])), static unification across rule variables, and runtime validation of base/derived/foreign results.
 - Per-argument hash indexes, dynamic selectivity planning, and low-allocation join evaluation with streaming candidate iteration.
 - Semi-naive fixpoint evaluation with extensional/derived predicate separation, delta variants for recursive joins, and evaluation statistics.
@@ -19,7 +20,7 @@ AynAyn Datalog is a general-purpose declarative rule engine intended for Node.js
 - Structured compiler IR and executable ES-module generation with statically imported FFI bindings, specialized per-rule head-projection kernels, and createEngine()/query() entrypoints.
 - Browser-safe runtime entrypoint (@aynayn/datalog/runtime) without Node.js built-in dependencies.
 
-This is an early prototype, not yet a complete or stable language implementation. Full proof trees, calibrated multivariate covariance models, incremental maintenance for complex non-call negation, fully fused join loops, async foreign calls, and further join-planner optimization remain in development.
+This is an early prototype, not yet a complete or stable language implementation. Full proof trees, calibration across speaker-disjoint control sets, incremental maintenance for complex non-call negation, fully fused join loops, async foreign calls, and further join-planner optimization remain in development.
 
 ## Development
 

@@ -76,6 +76,11 @@ export class Parser {
   }
   private parsePredicate(): Predicate { const t = this.parseTerm(); if (t.kind === "atom") return { name: t.value, args: [] }; if (t.kind === "compound") return { name: t.functor, args: t.args }; throw new ParseError("Clause head must be a predicate", this.location()); }
   private parseTerm(): Term {
+    if(this.accept("-")){
+      const number=this.current;
+      if(number.kind!=="number")throw new ParseError("Expected numeric literal after -",this.location());
+      this.advance();return {kind:"number",value:-Number(number.value)};
+    }
     const t = this.current;
     if (t.kind === "variable") { this.advance(); return { kind: "variable", name: t.value }; }
     if (t.kind === "number") { this.advance(); return { kind: "number", value: Number(t.value) }; }

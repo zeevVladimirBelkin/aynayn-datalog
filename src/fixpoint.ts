@@ -99,8 +99,20 @@ function boolTerm(term:Term,label:string):boolean{
   throw new Error(label+" must be true or false");
 }
 function provenanceTerm(term:Term):string[]{
-  if(term.kind!=="list")throw new Error("Evidence provenance must be a list of atoms or strings");
+  if(term.kind!=="list"||term.tail)throw new Error("Evidence provenance must be a proper list of atoms or strings");
   return term.items.map((item)=>atomOrString(item,"Provenance item"));
+}
+function correlationPairsTerm(term:Term):Readonly<Record<string,number>>{
+  if(term.kind!=="list"||term.tail)throw new Error("Evidence pairwise correlations must be a proper list");
+  const result:Record<string,number>=Object.create(null) as Record<string,number>;
+  for(const item of term.items){
+    if(item.kind!=="compound"||item.functor!=="correlation"||item.args.length!==2)throw new Error("Pairwise correlation entries must use correlation(EvidenceId, Coefficient)");
+    const id=atomOrString(item.args[0]!,"Pairwise correlation evidence ID"),coefficient=numberTerm(item.args[1]!,"Pairwise correlation coefficient");
+    if(Object.prototype.hasOwnProperty.call(result,id))throw new Error("Duplicate pairwise correlation for evidence "+id);
+    if(coefficient< -1||coefficient>1)throw new RangeError("Pairwise correlation coefficient must be in [-1, 1]");
+    result[id]=coefficient;
+  }
+  return result;
 }
 function mergeProvenance(a:ReadonlySet<string>,b:ReadonlySet<string>):Set<string>{
   return new Set([...a,...b]);
@@ -509,7 +521,7 @@ export class FixpointEngine {
     }
     const evidenceByCandidate=new Map<string,CandidateEvidence["evidence"][number][]>();
     for(const [tupleId,tuple] of evidenceRows){
-      if(tuple.length!==7&&tuple.length!==8&&tuple.length!==9)throw new Error("Evidence relation "+options.evidence+" must have arity 7, 8 or 9: candidate, id, feature, weight, value, reliability, provenance, optional correlation group and correlation coefficient");
+      if(tuple.length!==7&&tuple.length!==8&&tuple.length!==9&&tuple.length!==10)throw new Error("Evidence relation "+options.evidence+" must have arity 7, 8, 9 or 10: candidate, id, feature, weight, value, reliability, provenance, optional correlation group, coefficient and pairwise correlations");
       const candidateId=termKey(tuple[0]!);
       if(!candidateTerms.has(candidateId))throw new Error("Evidence references unknown candidate "+candidateId);
       const explicit=provenanceTerm(tuple[6]!);
@@ -523,7 +535,8 @@ export class FixpointEngine {
       const provenance=[...new Set([...explicit,...support])];
       const baseId=atomOrString(tuple[1]!,"Evidence ID");
       const group=tuple.length>=8?atomOrString(tuple[7]!,"Evidence correlation group"):undefined;
-      const correlation=tuple.length===9?numberTerm(tuple[8]!,"Evidence correlation coefficient"):undefined;
+      const correlation=tuple.length>=9?numberTerm(tuple[8]!,"Evidence correlation coefficient"):undefined;
+      const correlations=tuple.length===10?correlationPairsTerm(tuple[9]!):undefined;
       const list=evidenceByCandidate.get(candidateId)??[];
       list.push({
         id:baseId,
@@ -533,7 +546,8 @@ export class FixpointEngine {
         reliability:numberTerm(tuple[5]!,"Evidence reliability"),
         provenance,
         ...(group?{correlationGroup:group}:{}),
-        ...(correlation!==undefined?{correlation}:{})
+        ...(correlation!==undefined?{correlation}:{}),
+        ...(correlations!==undefined?{correlations}:{})
       });
       evidenceByCandidate.set(candidateId,list);
     }    const priors=new Map<string,number>();
