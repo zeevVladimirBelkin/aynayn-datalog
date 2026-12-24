@@ -1,0 +1,120 @@
+﻿import type { ArithmeticExpression, Clause, Goal, Predicate, Program, SourceLocation, Term } from "./ast.js";
+interface Token { kind: "atom" | "variable" | "number" | "string" | "symbol" | "eof"; value: string; offset: number; line: number; column: number }
+export class ParseError extends Error {
+  constructor(message: string, readonly location: SourceLocation) { super(`${message} at ${location.line}:${location.column}`); this.name = "ParseError"; }
+}
+class Lexer {
+  private offset = 0; private line = 1; private column = 1;
+  constructor(private readonly source: string) {}
+  next(): Token {
+    this.skipTrivia(); const start = { offset: this.offset, line: this.line, column: this.column };
+    if (this.offset >= this.source.length) return { kind: "eof", value: "", ...start };
+    const c = this.peek()!;
+    if (/[A-Z_]/.test(c)) return this.readWord("variable", start);
+    if (/[a-z]/.test(c)) return this.readWord("atom", start);
+    if (/[0-9]/.test(c)) return this.readNumber(start);
+    if (c === "'" || c === '"') return this.readString(c, start);
+    for (const symbol of [":-", "\\+", "\\=", "=<", ">="]) if (this.source.startsWith(symbol, this.offset)) return this.readSymbol(symbol, start);
+    if ("()[],.|+-*/<>=".includes(c)) return this.readSymbol(c, start);
+    throw new ParseError(`Unexpected character ${JSON.stringify(c)}`, start);
+  }
+  private skipTrivia(): void {
+    while (this.offset < this.source.length) {
+      const c = this.peek()!;
+      if (/\s/.test(c)) { this.advance(); continue; }
+      if (c === "%") { while (this.offset < this.source.length && this.peek() !== "\n") this.advance(); continue; }
+      if (this.source.startsWith("/*", this.offset)) {
+        const start = { offset: this.offset, line: this.line, column: this.column }; this.advance(); this.advance();
+        while (this.offset < this.source.length && !this.source.startsWith("*/", this.offset)) this.advance();
+        if (this.offset >= this.source.length) throw new ParseError("Unterminated block comment", start);
+        this.advance(); this.advance(); continue;
+      }
+      break;
+    }
+  }
+  private readWord(kind: "atom" | "variable", start: SourceLocation): Token { let value = ""; while (this.peek() && /[A-Za-z0-9_]/.test(this.peek()!)) value += this.advance(); return { kind, value, ...start }; }
+  private readNumber(start: SourceLocation): Token {
+    let value = ""; while (this.peek() && /[0-9]/.test(this.peek()!)) value += this.advance();
+    if (this.peek() === "." && /[0-9]/.test(this.source[this.offset + 1] ?? "")) { value += this.advance(); while (this.peek() && /[0-9]/.test(this.peek()!)) value += this.advance(); }
+    return { kind: "number", value, ...start };
+  }
+  private readString(quote: string, start: SourceLocation): Token {
+    this.advance(); let value = "";
+    while (this.offset < this.source.length && this.peek() !== quote) {
+      const c = this.advance();
+      if (c === "\\") { const e = this.advance(); value += ({ n: "\n", r: "\r", t: "\t" } as Record<string,string>)[e] ?? e; } else value += c;
+    }
+    if (this.peek() !== quote) throw new ParseError("Unterminated string", start);
+    this.advance(); return { kind: "string", value, ...start };
+  }
+  private readSymbol(value: string, start: SourceLocation): Token { for (let i = 0; i < value.length; i++) this.advance(); return { kind: "symbol", value, ...start }; }
+  private peek(): string | undefined { return this.source[this.offset]; }
+  private advance(): string { const c = this.source[this.offset++]!; if (c === "\n") { this.line++; this.column = 1; } else this.column++; return c; }
+}
+export class Parser {
+  private lexer!: Lexer; private current!: Token;
+  parse(source: string): Program {
+    this.lexer = new Lexer(source); this.current = this.lexer.next(); const clauses: Clause[] = []; const directives: Predicate[] = [];
+    while (this.current.kind !== "eof") {
+      if (this.accept(":-")) { directives.push(this.parsePredicate()); this.expect("."); }
+      else clauses.push(this.parseClause());
+    }
+    return { clauses, directives };
+  }  private parseClause(): Clause {
+    const source = this.location(); const head = this.parsePredicate(); const body: Goal[] = [];
+    if (this.accept(":-")) { do { body.push(this.parseGoal()); } while (this.accept(",")); }
+    this.expect("."); return { head, body, source };
+  }
+  private parseGoal(): Goal {
+    if (this.accept("not") || this.accept("\\+")) return { kind: "not", goal: this.parseGoal() };
+    const left = this.parseTerm();
+    if (this.accept("=")) return { kind: "unify", left, right: this.parseTerm() };
+    for (const op of ["\\=", "<", "=<", ">", ">="] as const) if (this.accept(op)) return { kind: "compare", operator: op, left, right: this.parseTerm() };
+    if (this.accept("is")) return { kind: "is", target: left, expression: this.parseArithmetic() };
+    if (left.kind === "atom" || left.kind === "compound") return { kind: "call", predicate: left.kind === "atom" ? { name: left.value, args: [] } : { name: left.functor, args: left.args } };
+    throw new ParseError("Expected a predicate or goal operator", this.location());
+  }
+  private parsePredicate(): Predicate { const t = this.parseTerm(); if (t.kind === "atom") return { name: t.value, args: [] }; if (t.kind === "compound") return { name: t.functor, args: t.args }; throw new ParseError("Clause head must be a predicate", this.location()); }
+  private parseTerm(): Term {
+    const t = this.current;
+    if (t.kind === "variable") { this.advance(); return { kind: "variable", name: t.value }; }
+    if (t.kind === "number") { this.advance(); return { kind: "number", value: Number(t.value) }; }
+    if (t.kind === "string") { this.advance(); return { kind: "string", value: t.value }; }
+    if (t.kind === "atom") {
+      this.advance(); if (!this.accept("(")) return { kind: "atom", value: t.value };
+      const args: Term[] = []; if (!this.accept(")")) { do { args.push(this.parseTerm()); } while (this.accept(",")); this.expect(")"); }
+      return { kind: "compound", functor: t.value, args };
+    }
+    if (this.accept("[")) { const items: Term[] = []; if (!this.accept("]")) { do { items.push(this.parseTerm()); } while (this.accept(",")); this.expect("]"); } return { kind: "list", items }; }
+    if (this.accept("(")) { const term = this.parseTerm(); this.expect(")"); return term; }
+    throw new ParseError("Expected term", this.location());
+  }
+  private parseArithmetic(min = 0): ArithmeticExpression {
+    let left: ArithmeticExpression;
+    if (this.accept("-")) left = { kind: "unary", operator: "-", operand: this.parseArithmetic(30) };
+    else if (this.accept("+")) left = { kind: "unary", operator: "+", operand: this.parseArithmetic(30) };
+    else {
+      const t = this.current;
+      if (t.kind === "number") { this.advance(); left = { kind: "number", value: Number(t.value) }; }
+      else if (t.kind === "variable") { this.advance(); left = { kind: "variable", name: t.value }; }
+      else if (t.kind === "atom") {
+        this.advance();
+        if (!this.accept("(")) throw new ParseError("A bare atom is not an arithmetic expression", this.location());
+        const args: Term[] = []; if (!this.accept(")")) { do { args.push(this.parseTerm()); } while (this.accept(",")); this.expect(")"); }
+        left = { kind: "call", name: t.value, args };
+      }
+      else if (this.accept("(")) { left = this.parseArithmetic(); this.expect(")"); }
+      else throw new ParseError("Expected arithmetic expression", this.location());
+    }
+    const prec: Record<string, number> = { "+": 10, "-": 10, "*": 20, "/": 20 };
+    while ((prec[this.current.value] ?? -1) >= min) {
+      const op = this.current.value as "+" | "-" | "*" | "/"; const p = prec[op]!; this.advance();
+      left = { kind: "binary", operator: op, left, right: this.parseArithmetic(p + 1) };
+    }
+    return left;
+  }  private accept(value: string): boolean { if (this.current.value !== value) return false; this.advance(); return true; }
+  private expect(value: string): void { if (!this.accept(value)) throw new ParseError(`Expected ${value}, got ${this.current.value || "end of input"}`, this.location()); }
+  private advance(): void { this.current = this.lexer.next(); }
+  private location(): SourceLocation { return { offset: this.current.offset, line: this.current.line, column: this.current.column }; }
+}
+export function parse(source: string): Program { return new Parser().parse(source); }

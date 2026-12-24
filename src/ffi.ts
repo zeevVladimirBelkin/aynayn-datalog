@@ -1,0 +1,84 @@
+import { resolve, isAbsolute } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { Predicate, Program, Term } from "./ast.js";
+
+export interface ForeignFunctionDeclaration {
+  readonly module: string;
+  readonly name: string;
+  readonly exportName: string;
+  readonly argumentTypes: readonly string[];
+  readonly returnType: string;
+  readonly pure: boolean;
+  readonly deterministic: boolean;
+  readonly asynchronous: boolean;
+}
+export interface ForeignModuleConfig { readonly [logicalName: string]: string }
+export type ForeignFunction = (...args: unknown[]) => unknown;
+export type ForeignRegistry = ReadonlyMap<string, ForeignFunction>;
+
+function atom(term: Term | undefined, description: string): string {
+  if (!term || (term.kind !== "atom" && term.kind !== "string")) throw new Error(`Expected ${description} to be an atom or string`);
+  return term.value;
+}
+function list(term: Term | undefined, description: string): readonly Term[] {
+  if (!term || term.kind !== "list") throw new Error(`Expected ${description} to be a list`);
+  return term.items;
+}
+function optionNames(term: Term): { flags: Set<string>; exportName?: string } {
+  const flags = new Set<string>(); let exportName: string | undefined;
+  for (const option of list(term, "foreign function options")) {
+    if (option.kind === "atom") flags.add(option.value);
+    else if (option.kind === "compound" && option.functor === "export" && option.args.length === 1) exportName = atom(option.args[0], "export name");
+    else throw new Error("Unsupported foreign function option");
+  }
+  return { flags, ...(exportName ? { exportName } : {}) };
+}
+export function readForeignDeclarations(program: Program): ForeignFunctionDeclaration[] {
+  const declaredModules = new Set<string>();
+  const declarations: ForeignFunctionDeclaration[] = [];
+  for (const directive of program.directives) {
+    if (directive.name === "foreign_module") {
+      if (directive.args.length !== 1) throw new Error("foreign_module/1 expected");
+      declaredModules.add(atom(directive.args[0], "module name"));
+      continue;
+    }
+    if (directive.name !== "foreign_function") continue;
+    if (directive.args.length !== 5) throw new Error("foreign_function/5 expected");
+    const module = atom(directive.args[0], "logical module name");
+    const name = atom(directive.args[1], "function name");
+    const argumentTypes = list(directive.args[2], "argument types").map((x) => atom(x, "argument type"));
+    const returnType = atom(directive.args[3], "return type");
+    const { flags, exportName } = optionNames(directive.args[4]!);
+    declarations.push({
+      module, name, exportName: exportName ?? name, argumentTypes, returnType,
+      pure: flags.has("pure"),
+      deterministic: !flags.has("nondeterministic"),
+      asynchronous: flags.has("async")
+    });
+  }
+  for (const declaration of declarations) if (!declaredModules.has(declaration.module)) throw new Error(`Foreign module ${declaration.module} was not declared`);
+  return declarations;
+}
+function moduleSpecifier(specifier: string): string {
+  if (specifier.startsWith("file:")) return specifier;
+  if (specifier.startsWith(".") || isAbsolute(specifier)) return pathToFileURL(resolve(specifier)).href;
+  return specifier;
+}
+export async function loadForeignFunctions(program: Program, modules: ForeignModuleConfig): Promise<ForeignRegistry> {
+  const declarations = readForeignDeclarations(program);
+  const namespaces = new Map<string, Record<string, unknown>>();
+  for (const declaration of declarations) {
+    const specifier = modules[declaration.module];
+    if (!specifier) throw new Error(`No module mapping configured for ${declaration.module}`);
+    if (!namespaces.has(declaration.module)) namespaces.set(declaration.module, await import(moduleSpecifier(specifier)) as Record<string, unknown>);
+  }
+  const registry = new Map<string, ForeignFunction>();
+  for (const declaration of declarations) {
+    const namespace = namespaces.get(declaration.module)!;
+    const fn = namespace[declaration.exportName];
+    if (typeof fn !== "function") throw new Error(`Export ${declaration.exportName} not found in module ${declaration.module}`);
+    registry.set(`${declaration.name}/${declaration.argumentTypes.length}`, fn as ForeignFunction);
+  }
+  return registry;
+}
+export function foreignFunctionKey(predicate: Predicate): string { return `${predicate.name}/${predicate.args.length}`; }

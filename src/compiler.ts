@@ -1,0 +1,90 @@
+import type { Goal, Predicate, Program, Term } from "./ast.js";
+import { parse } from "./parser.js";
+import { readForeignDeclarations, type ForeignFunctionDeclaration } from "./ffi.js";
+
+export interface ProgramIR {
+  readonly irVersion: 1;
+  readonly clauses: Program["clauses"];
+  readonly directives: readonly Predicate[];
+  readonly foreignFunctions: readonly ForeignFunctionDeclaration[];
+  readonly dependencies: readonly { readonly from: string; readonly to: string; readonly negative: boolean }[];
+}
+export interface CompileOptions { readonly foreignModules?: Readonly<Record<string,string>> }
+export class CompileError extends Error { constructor(message:string){super(message);this.name="CompileError";} }
+
+function variables(term:Term, output:Set<string>):void {
+  if(term.kind==="variable" && term.name!=="_") output.add(term.name);
+  else if(term.kind==="compound") term.args.forEach((x)=>variables(x,output));
+  else if(term.kind==="list") {term.items.forEach((x)=>variables(x,output));if(term.tail)variables(term.tail,output);}
+}
+function goalVars(goal:Goal):Set<string> {
+  const out=new Set<string>(), visit=(t:Term)=>variables(t,out);
+  if(goal.kind==="call") goal.predicate.args.forEach(visit);
+  else if(goal.kind==="not") for(const v of goalVars(goal.goal))out.add(v);
+  else if(goal.kind==="unify" || goal.kind==="compare"){visit(goal.left);visit(goal.right);}
+  else {visit(goal.target); const expr=(e:typeof goal.expression):void=>{if(e.kind==="variable")out.add(e.name);else if(e.kind==="binary"){expr(e.left);expr(e.right);}else if(e.kind==="unary")expr(e.operand);else if(e.kind==="call")e.args.forEach(visit);};expr(goal.expression);}
+  return out;
+}
+function predicateKey(p:Predicate):string{return `${p.name}/${p.args.length}`;}
+function validateSafety(program:Program):void {
+  for(const clause of program.clauses){
+    const bound=new Set<string>();
+    for(const goal of clause.body){
+      if(goal.kind==="call"){goalVars(goal).forEach((v)=>bound.add(v));continue;}
+      if(goal.kind==="unify"){
+        const left=new Set<string>(),right=new Set<string>();variables(goal.left,left);variables(goal.right,right);
+        const leftReady=[...left].every((v)=>bound.has(v)),rightReady=[...right].every((v)=>bound.has(v));
+        if(leftReady)right.forEach((v)=>bound.add(v));
+        if(rightReady)left.forEach((v)=>bound.add(v));
+        continue;
+      }
+      if(goal.kind==="is"){
+        const expressionVars=new Set<string>();
+        const expr=(e:typeof goal.expression):void=>{if(e.kind==="variable")expressionVars.add(e.name);else if(e.kind==="binary"){expr(e.left);expr(e.right);}else if(e.kind==="unary")expr(e.operand);else if(e.kind==="call")e.args.forEach((t)=>variables(t,expressionVars));};
+        expr(goal.expression);
+        for(const v of expressionVars)if(!bound.has(v))throw new CompileError(`Unsafe is expression in ${predicateKey(clause.head)}: variable ${v} is not bound by a preceding positive goal`);
+        const targetVars=new Set<string>();variables(goal.target,targetVars);targetVars.forEach((v)=>bound.add(v));
+        continue;
+      }
+      const vars=goalVars(goal);
+      for(const v of vars)if(!bound.has(v))throw new CompileError(`Unsafe ${goal.kind} in ${predicateKey(clause.head)}: variable ${v} is not bound by a preceding positive goal`);
+    }
+    const headVars=new Set<string>(); clause.head.args.forEach((x)=>variables(x,headVars));
+    for(const v of headVars)if(!bound.has(v))throw new CompileError(`Unsafe rule head ${predicateKey(clause.head)}: variable ${v} is not bound in the body`);
+  }
+}
+function dependencies(program:Program):ProgramIR["dependencies"] {
+  const edges:{from:string;to:string;negative:boolean}[]=[];
+  const visit=(head:string,goal:Goal,negative:boolean)=>{
+    if(goal.kind==="call")edges.push({from:head,to:predicateKey(goal.predicate),negative});
+    else if(goal.kind==="not")visit(head,goal.goal,true);
+  };
+  for(const clause of program.clauses)for(const goal of clause.body)visit(predicateKey(clause.head),goal,false);
+  return edges;
+}
+function validateStratification(edges:ProgramIR["dependencies"]):void {
+  const graph=new Map<string,string[]>();
+  for(const edge of edges){const list=graph.get(edge.from)??[];list.push(edge.to);graph.set(edge.from,list);}
+  for(const edge of edges.filter((x)=>x.negative)){
+    const pending=[edge.to],seen=new Set<string>();
+    while(pending.length){const node=pending.pop()!;if(node===edge.from)throw new CompileError(`Program is not stratifiable: negative dependency cycle through ${edge.from} and ${edge.to}`);if(seen.has(node))continue;seen.add(node);pending.push(...(graph.get(node)??[]));}
+  }
+}
+export function compileToIR(source:string,options:CompileOptions={}):ProgramIR {
+  const program=parse(source);validateSafety(program);
+  const foreignFunctions=readForeignDeclarations(program);
+  for(const fn of foreignFunctions)if(!options.foreignModules?.[fn.module])throw new CompileError(`Missing build configuration for foreign module ${fn.module}`);
+  const deps=dependencies(program);validateStratification(deps);
+  return {irVersion:1,clauses:program.clauses,directives:program.directives,foreignFunctions,dependencies:deps};
+}
+export function emitJavaScriptModule(ir:ProgramIR,options:CompileOptions):string {
+  const imports=new Map<string,string>();
+  for(const fn of ir.foreignFunctions){const specifier=options.foreignModules?.[fn.module];if(!specifier)throw new CompileError(`Missing build configuration for foreign module ${fn.module}`);imports.set(fn.module,specifier);}
+  const lines:string[]=[];let index=0;const aliases=new Map<string,string>();
+  for(const [name,specifier] of imports){const alias=`__foreign${index++}`;aliases.set(name,alias);lines.push(`import * as ${alias} from ${JSON.stringify(specifier)};`);}
+  lines.push(`export const programIR = Object.freeze(${JSON.stringify({irVersion:ir.irVersion,clauses:ir.clauses,directives:ir.directives,dependencies:ir.dependencies})});`);
+  const bindings=ir.foreignFunctions.map((fn)=>`${JSON.stringify(`${fn.name}/${fn.argumentTypes.length}`)}: ${aliases.get(fn.module)}[${JSON.stringify(fn.exportName)}]`);
+  lines.push(`export const foreignFunctions = Object.freeze({${bindings.join(",")}});`);
+  lines.push("export default Object.freeze({ programIR, foreignFunctions });");
+  return lines.join("\n")+"\n";
+}

@@ -1,0 +1,191 @@
+﻿import type { ArithmeticExpression, Clause, Goal, Predicate, Program, Term } from "./ast.js";
+import { parse } from "./parser.js";
+
+export type Substitution = Map<string, Term>;
+export type Builtin = (args: readonly Term[], substitution: Substitution) => Iterable<Substitution>;
+export interface QueryResult { readonly bindings: Readonly<Record<string, Term>> }
+export interface InterpreterOptions { readonly maxDepth?: number; readonly maxSolutions?: number; readonly foreignFunctions?: ReadonlyMap<string, (...args: unknown[]) => unknown> }
+
+function dereference(term: Term, substitution: Substitution): Term {
+  let current = term;
+  while (current.kind === "variable" && substitution.has(current.name)) current = substitution.get(current.name)!;
+  return current;
+}
+function occurs(name: string, term: Term, substitution: Substitution): boolean {
+  const value = dereference(term, substitution);
+  if (value.kind === "variable") return value.name === name;
+  if (value.kind === "compound") return value.args.some((x) => occurs(name, x, substitution));
+  if (value.kind === "list") return value.items.some((x) => occurs(name, x, substitution)) || (value.tail ? occurs(name, value.tail, substitution) : false);
+  return false;
+}
+export function unify(left: Term, right: Term, input: Substitution): Substitution | null {
+  const substitution = new Map(input);
+  const pending: [Term, Term][] = [[left, right]];
+  while (pending.length) {
+    const [a0, b0] = pending.pop()!;
+    const a = dereference(a0, substitution), b = dereference(b0, substitution);
+    if (a.kind === "variable") { if (b.kind === "variable" && a.name === b.name) continue; if (occurs(a.name, b, substitution)) return null; substitution.set(a.name, b); continue; }
+    if (b.kind === "variable") { if (occurs(b.name, a, substitution)) return null; substitution.set(b.name, a); continue; }
+    if (a.kind !== b.kind) return null;
+    if (a.kind === "atom" && b.kind === "atom" && a.value === b.value) continue;
+    if (a.kind === "string" && b.kind === "string" && a.value === b.value) continue;
+    if (a.kind === "number" && b.kind === "number" && a.value === b.value) continue;
+    if (a.kind === "compound" && b.kind === "compound" && a.functor === b.functor && a.args.length === b.args.length) { for (let i=0;i<a.args.length;i++) pending.push([a.args[i]!,b.args[i]!]); continue; }
+    if (a.kind === "list" && b.kind === "list" && a.items.length === b.items.length && Boolean(a.tail) === Boolean(b.tail)) { for (let i=0;i<a.items.length;i++) pending.push([a.items[i]!,b.items[i]!]); if (a.tail && b.tail) pending.push([a.tail,b.tail]); continue; }
+    return null;
+  }
+  return substitution;
+}
+function freshTerm(term: Term, suffix: string): Term {
+  if (term.kind === "variable") return { ...term, name: term.name === "_" ? `_anon${suffix}_${Math.random()}` : `${term.name}#${suffix}` };
+  if (term.kind === "compound") return { ...term, args: term.args.map((x)=>freshTerm(x,suffix)) };
+  if (term.kind === "list") return { ...term, items: term.items.map((x)=>freshTerm(x,suffix)), ...(term.tail ? {tail:freshTerm(term.tail,suffix)} : {}) };
+  return term;
+}
+function freshClause(clause: Clause, id: number): Clause {
+  const suffix = String(id);
+  return { ...clause, head: { ...clause.head, args: clause.head.args.map((x)=>freshTerm(x,suffix)) }, body: clause.body.map((goal)=>freshGoal(goal,suffix)) };
+}
+function freshGoal(goal: Goal, suffix: string): Goal {
+  const term = (x: Term) => freshTerm(x,suffix);
+  switch(goal.kind) {
+    case "call": return { kind:"call", predicate:{...goal.predicate,args:goal.predicate.args.map(term)} };
+    case "not": return { kind:"not", goal:freshGoal(goal.goal,suffix) };
+    case "unify": return { ...goal, left:term(goal.left), right:term(goal.right) };
+    case "compare": return { ...goal, left:term(goal.left), right:term(goal.right) };
+    case "is": return { ...goal, target:term(goal.target), expression:freshExpression(goal.expression,suffix) };
+  }
+}
+function freshExpression(e: ArithmeticExpression, suffix: string): ArithmeticExpression {
+  if (e.kind === "variable") return { ...e, name: `${e.name}#${suffix}` };
+  if (e.kind === "call") return { ...e, args:e.args.map((x)=>freshTerm(x,suffix)) };
+  if (e.kind === "binary") return { ...e, left:freshExpression(e.left,suffix), right:freshExpression(e.right,suffix) };
+  if (e.kind === "unary") return { ...e, operand:freshExpression(e.operand,suffix) };
+  return e;
+}function numeric(term: Term, substitution: Substitution): number {
+  const value = dereference(term, substitution);
+  if (value.kind !== "number") throw new Error("Expected a bound numeric term");
+  return value.value;
+}
+function termToJs(term:Term, substitution:Substitution):unknown {
+  const value=reify(term,substitution);
+  if(value.kind==="atom" || value.kind==="string")return value.value;
+  if(value.kind==="number")return value.value;
+  if(value.kind==="list")return value.items.map((x)=>termToJs(x,substitution));
+  if(value.kind==="compound")return {functor:value.functor,args:value.args.map((x)=>termToJs(x,substitution))};
+  throw new Error("Foreign function arguments must be ground");
+}
+export function evaluateArithmetic(e: ArithmeticExpression, s: Substitution, foreign:ReadonlyMap<string,(...args:unknown[])=>unknown> = new Map()): number {
+  if (e.kind === "number") return e.value;
+  if (e.kind === "variable") return numeric({kind:"variable",name:e.name},s);
+  if (e.kind === "call") {
+    const fn=foreign.get(`${e.name}/${e.args.length}`);
+    if(!fn)throw new Error(`Foreign function ${e.name}/${e.args.length} is not registered`);
+    const result=fn(...e.args.map((x)=>termToJs(x,s)));
+    if(result && typeof result === "object" && "then" in result)throw new Error("Async foreign functions are not supported by the synchronous reference interpreter");
+    if(typeof result!=="number" || !Number.isFinite(result))throw new Error(`Foreign function ${e.name} must return a finite number in an arithmetic expression`);
+    return result;
+  }
+  if (e.kind === "unary") { const v=evaluateArithmetic(e.operand,s,foreign); return e.operator === "-" ? -v : v; }
+  const a=evaluateArithmetic(e.left,s,foreign), b=evaluateArithmetic(e.right,s,foreign);
+  if (e.operator === "+") return a+b; if (e.operator === "-") return a-b; if (e.operator === "*") return a*b;
+  if (b === 0) throw new RangeError("Division by zero");
+  return a/b;
+}
+export function isGround(term: Term, s: Substitution): boolean {
+  const t=dereference(term,s);
+  if (t.kind === "variable") return false;
+  if (t.kind === "compound") return t.args.every((x)=>isGround(x,s));
+  if (t.kind === "list") return t.items.every((x)=>isGround(x,s)) && (!t.tail || isGround(t.tail,s));
+  return true;
+}
+export function reify(term: Term, s: Substitution): Term {
+  const t=dereference(term,s);
+  if (t.kind === "compound") return { ...t, args:t.args.map((x)=>reify(x,s)) };
+  if (t.kind === "list") return { ...t, items:t.items.map((x)=>reify(x,s)), ...(t.tail ? {tail:reify(t.tail,s)} : {}) };
+  return t;
+}
+export class ReferenceInterpreter {
+  private readonly index = new Map<string, Clause[]>();
+  private readonly builtins = new Map<string, Builtin>();
+  private freshId = 0;
+  private readonly maxDepth: number;
+  private readonly maxSolutions: number;
+  private readonly foreignFunctions: ReadonlyMap<string, (...args: unknown[]) => unknown>;
+  constructor(private readonly program: Program, options: InterpreterOptions = {}) {
+    this.maxDepth=options.maxDepth ?? 256; this.maxSolutions=options.maxSolutions ?? 10000; this.foreignFunctions=options.foreignFunctions ?? new Map();
+    for (const clause of program.clauses) { const key=this.key(clause.head); const list=this.index.get(key) ?? []; list.push(clause); this.index.set(key,list); }
+    this.installBuiltins();
+  }
+  registerBuiltin(name: string, arity: number, fn: Builtin): void { this.builtins.set(`${name}/${arity}`,fn); }
+  query(goalSource: string): QueryResult[] {
+    const queryProgram=parse(`query_result :- ${goalSource}.`);
+    const goals=queryProgram.clauses[0]!.body;
+    const variables=new Set<string>();
+    const visit=(t:Term)=>{ if(t.kind==="variable" && t.name!=="_") variables.add(t.name); else if(t.kind==="compound") t.args.forEach(visit); else if(t.kind==="list") {t.items.forEach(visit); if(t.tail) visit(t.tail);} };
+    for(const g of goals) this.visitGoal(g,visit);
+    const results: QueryResult[]=[]; const seen=new Set<string>(); let count=0;
+    for(const s of this.solve(goals,new Map(),0)) {
+      if(count++ >= this.maxSolutions) throw new Error("Maximum query solution count exceeded");
+      const bindings:Record<string,Term>={}; for(const name of variables) { const value=reify({kind:"variable",name},s); if(value.kind!=="variable" || value.name!==name) bindings[name]=value; }
+      const key=JSON.stringify(bindings); if(!seen.has(key)){seen.add(key);results.push({bindings});}
+    }
+    return results;
+  }
+  private visitGoal(g:Goal, visit:(t:Term)=>void):void {
+    if(g.kind==="call") g.predicate.args.forEach(visit);
+    else if(g.kind==="not") this.visitGoal(g.goal,visit);
+    else if(g.kind==="unify" || g.kind==="compare") {visit(g.left);visit(g.right);}
+    else {visit(g.target); const walk=(e:ArithmeticExpression)=>{if(e.kind==="variable") visit({kind:"variable",name:e.name}); else if(e.kind==="binary"){walk(e.left);walk(e.right);} else if(e.kind==="unary") walk(e.operand); else if(e.kind==="call") e.args.forEach(visit);};walk(g.expression);}
+  }
+  private *solve(goals:readonly Goal[], substitution:Substitution, depth:number):Iterable<Substitution> {
+    if(depth>this.maxDepth) throw new Error("Maximum evaluation depth exceeded (possible recursion cycle)");
+    if(!goals.length) { yield substitution; return; }
+    const [goal,...rest]=goals;
+    if (!goal) return;
+    if(goal.kind==="unify") { const s=unify(goal.left,goal.right,substitution); if(s) yield* this.solve(rest,s,depth); return; }
+    if(goal.kind==="compare") {
+      const a=reify(goal.left,substitution), b=reify(goal.right,substitution);
+      if(goal.operator==="=") {const s=unify(a,b,substitution); if(s) yield* this.solve(rest,s,depth); return;}
+      if(goal.operator==="\\=") {if(!unify(a,b,substitution)) yield* this.solve(rest,substitution,depth); return;}
+      if(!isGround(a,substitution)||!isGround(b,substitution)) throw new Error("Comparison operands must be ground");
+      const av=numeric(a,substitution), bv=numeric(b,substitution);
+      const ok=goal.operator==="<"?av<bv:goal.operator==="=<"?av<=bv:goal.operator===">"?av>bv:av>=bv;
+      if(ok) yield* this.solve(rest,substitution,depth); return;
+    }
+    if(goal.kind==="is") {
+      const value=evaluateArithmetic(goal.expression,substitution,this.foreignFunctions); const s=unify(goal.target,{kind:"number",value},substitution); if(s) yield* this.solve(rest,s,depth); return;
+    }
+    if(goal.kind==="not") {
+      if(!this.goalVariablesGround(goal.goal,substitution)) throw new Error("Negation requires all variables to be ground (safe negation)");
+      const iterator=this.solve([goal.goal],new Map(substitution),depth+1)[Symbol.iterator]();
+      if(iterator.next().done) yield* this.solve(rest,substitution,depth);
+      return;
+    }
+    const predicate=goal.predicate; const key=this.key(predicate);
+    const builtin=this.builtins.get(key);
+    if(builtin) { for(const s of builtin(predicate.args,substitution)) yield* this.solve(rest,s,depth); return; }
+    for(const clause of this.index.get(key) ?? []) {
+      const fresh=freshClause(clause,++this.freshId);
+      let s:Substitution|null=new Map(substitution);
+      for(let i=0;i<predicate.args.length && s;i++) s=unify(predicate.args[i]!,fresh.head.args[i]!,s);
+      if(s) yield* this.solve([...fresh.body,...rest],s,depth+1);
+    }
+  }
+  private goalVariablesGround(goal:Goal,s:Substitution):boolean {
+    let ground=true; this.visitGoal(goal,(t)=>{if(!isGround(t,s)) ground=false;}); return ground;
+  }
+  private key(p:Predicate):string { return `${p.name}/${p.args.length}`; }
+  private installBuiltins():void {
+    this.registerBuiltin("true",0,(_args,s)=>[s]);
+    this.registerBuiltin("fail",0,()=>[]);
+    this.registerBuiltin("=",2,(a,s)=>{const result=unify(a[0]!,a[1]!,s);return result?[result]:[];});
+    this.registerBuiltin("member",2,(a,s)=>{
+      const list=reify(a[1]!,s); if(list.kind!=="list") throw new Error("member/2 currently expects a list");
+      const out:Substitution[]=[]; for(const item of list.items){const next=unify(a[0]!,item,s);if(next)out.push(next);} return out;
+    });
+  }
+}
+export function run(programSource:string, goalSource:string, options?:InterpreterOptions):QueryResult[] {
+  return new ReferenceInterpreter(parse(programSource),options).query(goalSource);
+}

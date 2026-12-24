@@ -1,0 +1,36 @@
+{
+  "name": "@aynayn/datalog",
+  "version": "0.1.0",
+  "description": "A JavaScript-targeting Weighted Datalog compiler and inference engine",
+  "license": "MPL-2.0",
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "node": { "import": "./dist/index.js" },
+      "browser": "./dist/runtime.js",
+      "import": "./dist/runtime.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime.d.ts",
+      "import": "./dist/runtime.js"
+    },
+    "./compiler": {
+      "types": "./dist/compiler.d.ts",
+      "node": { "import": "./dist/compiler.js" },
+      "import": "./dist/compiler.js"
+    }
+  },
+  "browser": "./dist/runtime.js",
+  "files": ["dist", "README.md", "SPEC.md", "LICENSE"],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test",
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
+  },
+  "devDependencies": {
+    "@types/node": "^26.0.0",
+    "typescript": "^5.9.3"
+  }
+}
