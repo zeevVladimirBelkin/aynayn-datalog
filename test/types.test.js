@@ -13,7 +13,7 @@ test("validates declared predicate signatures against facts and rule variables",
   assert.throws(() => compileToIR(`
     :- predicate_type(token, [string]).
     token(42).
-  `), /incompatible types: (string and integer|integer and string)/i);
+  `), /expected (string|integer), got (integer|string)|incompatible types: (string and integer|integer and string)/i);
   assert.throws(() => compileToIR(`
     :- predicate_type(token, [string]).
     :- predicate_type(position, [number]).
@@ -51,7 +51,7 @@ test("checks parameterized and nested list element types", () => {
   assert.throws(() => compileToIR(`
     :- predicate_type(words, [list(string)]).
     words(["one", 2]).
-  `), /incompatible types: (string and integer|integer and string)/i);
+  `), /expected (string|integer), got (integer|string)|incompatible types: (string and integer|integer and string)/i);
   assert.throws(() => compileToIR(`
     :- predicate_type(matrix, [list(list(integer))]).
     matrix([[1], ["two"]]).
@@ -84,11 +84,11 @@ test("statically validates foreign predicate argument types", () => {
     :- foreign_module(morphology).
     :- foreign_predicate(morphology, normalize, [string, string], [pure]).
     result(N) :- normalize(42, N).
-  `, { foreignModules: { morphology: "./fixtures/morphology.js" } }), /incompatible types: (string and integer|integer and string)/i);
+  `, { foreignModules: { morphology: "./fixtures/morphology.js" } }), /expected (string|integer), got (integer|string)|incompatible types: (string and integer|integer and string)/i);
 });test("unifies generic type variables across arguments and nested lists", () => {
   assert.doesNotThrow(() => compileToIR(":- predicate_type(same, [T, T]). :- predicate_type(wrapped, [T, list(T)]). same(1, 2). same(\"a\", \"b\"). wrapped(\"word\", [\"word\", \"other\"]). result(X) :- wrapped(X, [X])."));
   assert.throws(() => compileToIR(":- predicate_type(same, [T, T]). same(1, \"different\")."), /incompatible types: (integer and string|string and integer)/i);
-  assert.throws(() => compileToIR(":- predicate_type(wrapped, [T, list(T)]). wrapped(\"word\", [42])."), /incompatible types: (string and integer|integer and string)/i);
+  assert.throws(() => compileToIR(":- predicate_type(wrapped, [T, list(T)]). wrapped(\"word\", [42])."), /expected (string|integer), got (integer|string)|incompatible types: (string and integer|integer and string)/i);
   assert.throws(() => compileToIR(":- predicate_type(pair, [T, T]). invalid(X, Y) :- pair(X, Y), X is 1, Y = \"text\"."), /incompatible types/i);
   assert.throws(() => new FixpointEngine(parse(":- predicate_type(pair, [T, T]). pair(1, \"text\").")), /incompatible types/i);
 });
@@ -97,3 +97,27 @@ test("keeps generic type variables scoped to each predicate signature use", () =
   assert.doesNotThrow(() => compileToIR(":- predicate_type(identity, [T, T]). identity(1, 1). identity(\"word\", \"word\")."));
   assert.throws(() => compileToIR(":- predicate_type(identity, [T, T]). identity(1, 1). bad(X) :- identity(1, X), identity(\"word\", X)."), /incompatible types/i);
 });
+test("propagates element types through nested list variables", () => {
+  assert.doesNotThrow(() => compileToIR(":- predicate_type(words, [list(string)]). word(X) :- words([X])."));
+  assert.throws(() => compileToIR(":- predicate_type(words, [list(string)]). bad(X) :- words([X]), X = 42."), /expected string, got integer|incompatible types/i);
+  assert.throws(() => compileToIR(":- predicate_type(matrix, [list(list(integer))]). bad(X) :- matrix([[X]]), X = \"text\"."), /expected integer, got string|incompatible types/i);
+});
+
+test("unifies rule-variable types through variable-to-variable unification", () => {
+  assert.throws(() => compileToIR(":- predicate_type(text, [string]). :- predicate_type(count, [integer]). bad(X, Y) :- text(X), count(Y), X = Y."), /incompatible types|expected string, got integer|expected integer, got string/i);
+});
+
+test("rejects recursive types introduced by generic list constraints", () => {
+  assert.throws(() => compileToIR(":- predicate_type(wrapped, [T, list(T)]). bad(X) :- wrapped([X], X)."), /recursive type/i);
+});
+
+test("allows independent type variables in one predicate signature", () => {
+  assert.doesNotThrow(() => compileToIR(":- predicate_type(pair, [T, U]). pair(1, \"word\"). pair(\"word\", 2)."));
+});
+
+
+test("checks recursive typed relations and distinguishes term from atomic types", () => {
+  assert.doesNotThrow(() => compileToIR(`:- predicate_type(edge, [string, string]). :- predicate_type(path, [string, string]). edge("a", "b"). path(X, Y) :- edge(X, Y). path(X, Z) :- path(X, Y), edge(Y, Z).`));
+  assert.doesNotThrow(() => compileToIR(`:- predicate_type(term_value, [term]). term_value(foo(bar)).`));
+  assert.throws(() => compileToIR(`:- predicate_type(text, [string]). text(foo(bar)).`), /expected string, got term/i);
+});;

@@ -78,7 +78,7 @@ test("validates values returned by relational foreign predicates", () => {
   `);
   const invalid = new Map([["normalize/2", (args) => [[args[0], { kind: "number", value: 7 }]]]]);
   const engine = new FixpointEngine(program, { foreignPredicates: invalid });
-  assert.throws(() => engine.query("result(Output)"), /incompatible types: (string and integer|integer and string)/i);
+  assert.throws(() => engine.query("result(Output)"), /expected (string|integer), got (integer|string)|incompatible types: (string and integer|integer and string)/i);
 });
 test("supports recursively parameterized foreign predicate argument types", async () => {
   const program = parse(":- foreign_module(morphology). :- foreign_predicate(morphology, join_tokens, [list(list(string)), string], [pure, mode([in, out])]). source([[\"one\", \"two\"], [\"three\"]]). result(Output) :- source(Tokens), join_tokens(Tokens, Output).");

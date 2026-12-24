@@ -17,17 +17,28 @@ function isTypeVariable(type:DatalogTypeSpec):type is {readonly kind:"variable";
   return typeof type==="object"&&type.kind==="variable";
 }
 type TypeBindings=Map<string,DatalogTypeSpec>;
+function ruleVariableType(name:string):DatalogTypeSpec{return {kind:"variable",name:"rulevar:"+name};}
+function occursTypeVariable(name:string,type:DatalogTypeSpec,bindings:TypeBindings,seen=new Set<string>()):boolean{
+  if(isTypeVariable(type)){
+    if(type.name===name)return true;
+    if(seen.has(type.name))return false;
+    const bound=bindings.get(type.name);if(!bound)return false;
+    seen.add(type.name);const occurs=occursTypeVariable(name,bound,bindings,seen);seen.delete(type.name);return occurs;
+  }
+  return isListSpec(type)&&occursTypeVariable(name,type.item,bindings,seen);
+}
 function instantiateType(type:DatalogTypeSpec,scope:string):DatalogTypeSpec{
   if(isTypeVariable(type))return {kind:"variable",name:scope+":"+type.name};
   return isListSpec(type)?{kind:"list",item:instantiateType(type.item,scope)}:type;
 }
-function resolveType(type:DatalogTypeSpec,bindings:TypeBindings):DatalogTypeSpec{
+function resolveType(type:DatalogTypeSpec,bindings:TypeBindings,seen=new Set<string>()):DatalogTypeSpec{
   if(isTypeVariable(type)){
     const bound=bindings.get(type.name);
     if(!bound)return type;
-    const resolved=resolveType(bound,bindings);bindings.set(type.name,resolved);return resolved;
+    if(seen.has(type.name))throw new TypeCheckError("Recursive type binding involving "+type.name);
+    seen.add(type.name);const resolved=resolveType(bound,bindings,seen);seen.delete(type.name);bindings.set(type.name,resolved);return resolved;
   }
-  return isListSpec(type)?{kind:"list",item:resolveType(type.item,bindings)}:type;
+  return isListSpec(type)?{kind:"list",item:resolveType(type.item,bindings,seen)}:type;
 }
 function typeLabel(type:DatalogTypeSpec):string{
   return isListSpec(type)?"list("+typeLabel(type.item)+")":isTypeVariable(type)?type.name:type;
@@ -54,7 +65,7 @@ function typeOf(term:Term):DatalogTypeSpec {
   return "term";
 }function compatible(actual:DatalogTypeSpec,expected:DatalogTypeSpec):boolean {
   if(isTypeVariable(actual)||isTypeVariable(expected))return true;
-  if(actual==="any"||expected==="any"||expected==="term"||actual==="term")return true;
+  if(actual==="any"||expected==="any"||expected==="term")return true;
   if(isListSpec(expected)){
     if(actual==="list")return true;
     return isListSpec(actual)&&compatible(actual.item,expected.item);
@@ -67,20 +78,44 @@ function typeOf(term:Term):DatalogTypeSpec {
 }
 function unifyTypes(a:DatalogTypeSpec,b:DatalogTypeSpec,bindings:TypeBindings=new Map()):DatalogTypeSpec {
   a=resolveType(a,bindings);b=resolveType(b,bindings);
-  if(isTypeVariable(a)){if(isTypeVariable(b)&&a.name===b.name)return a;bindings.set(a.name,b);return b;}
-  if(isTypeVariable(b)){bindings.set(b.name,a);return a;}
+  if(isTypeVariable(a)){
+    if(isTypeVariable(b)&&a.name===b.name)return a;
+    if(occursTypeVariable(a.name,b,bindings))throw new TypeCheckError("Recursive type: "+typeLabel(a)+" occurs in "+typeLabel(b));
+    bindings.set(a.name,b);return resolveType(b,bindings);
+  }
+  if(isTypeVariable(b)){
+    if(occursTypeVariable(b.name,a,bindings))throw new TypeCheckError("Recursive type: "+typeLabel(b)+" occurs in "+typeLabel(a));
+    bindings.set(b.name,a);return resolveType(a,bindings);
+  }
   if(isListSpec(a)&&isListSpec(b))return {kind:"list",item:unifyTypes(a.item,b.item,bindings)};
   if(compatible(a,b))return a==="any"||a==="term"?b:a;
   if(compatible(b,a))return b==="any"||b==="term"?a:b;
   throw new TypeCheckError("Incompatible types: "+typeLabel(a)+" and "+typeLabel(b));
 }
-function validateValue(term:Term,expected:DatalogTypeSpec,where:string,bindings:TypeBindings=new Map()):void{
-  const actual=typeOf(term);
+function inferTermType(term:Term,variables:Map<string,DatalogTypeSpec>,bindings:TypeBindings):DatalogTypeSpec{
+  if(term.kind==="variable"){
+    const type=variables.get(term.name)??ruleVariableType(term.name);variables.set(term.name,type);return resolveType(type,bindings);
+  }
+  if(term.kind==="list"){
+    if(term.items.length===0)return {kind:"list",item:"any"};
+    let itemType=inferTermType(term.items[0]!,variables,bindings);
+    for(const item of term.items.slice(1))itemType=unifyTypes(itemType,inferTermType(item,variables,bindings),bindings);
+    return {kind:"list",item:itemType};
+  }
+  return typeOf(term);
+}
+function validateValue(term:Term,expected:DatalogTypeSpec,where:string,bindings:TypeBindings=new Map(),variables?:Map<string,DatalogTypeSpec>):void{
+  if(term.kind==="variable"&&variables){
+    const previous=variables.get(term.name)??ruleVariableType(term.name);
+    variables.set(term.name,unifyTypes(previous,expected,bindings));return;
+  }
+  const actual=variables?inferTermType(term,variables,bindings):typeOf(term);
+  if(!compatible(actual,expected))throw new TypeCheckError(where+": expected "+typeLabel(expected)+", got "+typeLabel(actual));
   const unified=unifyTypes(actual,expected,bindings);
   if(isListSpec(unified)){
     if(term.kind!=="list")throw new TypeCheckError(where+": expected "+typeLabel(unified)+", got "+typeLabel(actual));
-    term.items.forEach((item,index)=>validateValue(item,unified.item,where+" item "+(index+1),bindings));
-    if(term.tail)validateValue(term.tail,unified,where+" tail",bindings);
+    term.items.forEach((item,index)=>validateValue(item,unified.item,where+" item "+(index+1),bindings,variables));
+    if(term.tail)validateValue(term.tail,unified,where+" tail",bindings,variables);
   }
 }
 export function readPredicateTypeSignatures(program:Program):Map<string,readonly DatalogTypeSpec[]>{
@@ -128,11 +163,11 @@ export function validateProgramTypes(program:Program,foreign:readonly ForeignFun
     let predicateInstantiation=0;
     const constrain=(term:Term,expected:DatalogTypeSpec,where:string,typeBindings:TypeBindings=ruleTypeBindings):void=>{
       if(term.kind==="variable"){
-        const previous=vars.get(term.name);
-        vars.set(term.name,previous?unifyTypes(previous,expected,typeBindings):resolveType(expected,typeBindings));
+        const previous=vars.get(term.name)??ruleVariableType(term.name);
+        vars.set(term.name,unifyTypes(previous,expected,typeBindings));
         return;
       }
-      validateValue(term,expected,where,typeBindings);
+      validateValue(term,expected,where,typeBindings,vars);
     };
     const checkPredicate=(name:string,args:readonly Term[],where:string):void=>{
       const signature=signatures.get(name+"/"+args.length);
@@ -169,11 +204,17 @@ export function validateProgramTypes(program:Program,foreign:readonly ForeignFun
       }
       if(goal.kind==="unify"){
         const left=goal.left,right=goal.right;
-        if(left.kind==="variable"&&right.kind!=="variable")constrain(left,typeOf(right),"Unification");
-        else if(right.kind==="variable"&&left.kind!=="variable")constrain(right,typeOf(left),"Unification");
-        else if(left.kind!=="variable"&&right.kind!=="variable"){
-          const a=typeOf(left),b=typeOf(right);
-          if(!compatible(a,b))throw new TypeCheckError("Unification between incompatible types "+typeLabel(a)+" and "+typeLabel(b));
+        if(left.kind==="variable"&&right.kind!=="variable")constrain(left,inferTermType(right,vars,ruleTypeBindings),"Unification");
+        else if(right.kind==="variable"&&left.kind!=="variable")constrain(right,inferTermType(left,vars,ruleTypeBindings),"Unification");
+        else if(left.kind==="variable"&&right.kind==="variable"){
+          const unified=unifyTypes(vars.get(left.name)??ruleVariableType(left.name),vars.get(right.name)??ruleVariableType(right.name),ruleTypeBindings);
+          vars.set(left.name,unified);vars.set(right.name,unified);
+        } else {
+          const a=inferTermType(left,vars,ruleTypeBindings),b=inferTermType(right,vars,ruleTypeBindings);
+          if(!compatible(a,b)&&!compatible(b,a))throw new TypeCheckError("Unification between incompatible types "+typeLabel(a)+" and "+typeLabel(b));
+          const unified=unifyTypes(a,b,ruleTypeBindings);
+          validateValue(left,unified,"Unification left operand",ruleTypeBindings,vars);
+          validateValue(right,unified,"Unification right operand",ruleTypeBindings,vars);
         }
         continue;
       }
