@@ -14,12 +14,12 @@ AynAyn Datalog is a general-purpose declarative rule engine intended for Node.js
 - Predicate type declarations through predicate_type/2, nested list types, scoped parametric type variables (for example predicate_type(pair, [T, T])), static unification across rule variables, and runtime validation of base/derived/foreign results.
 - Per-argument hash indexes, dynamic selectivity planning, and low-allocation join evaluation with streaming candidate iteration.
 - Semi-naive fixpoint evaluation with extensional/derived predicate separation, delta variants for recursive joins, and evaluation statistics.
-- External fact updates through applyChanges(): positive-program insertions propagate only new deltas; deletions retract dependent proof supports while preserving alternative derivations; insertions into negated relations invalidate only proofs registered against the exact ground absence token; deletions under stratified negation still recompute the reverse dependency closure and affected strata.
+- External fact updates through applyChanges(): positive-program insertions propagate only new deltas; deletions retract dependent proof supports while preserving alternative derivations; simple ground-call negation uses exact absence-token watchers for both insertions and deletions, waking only rules that tested the changed absence; complex negation retains dependency-closure recomputation.
 - JavaScript FFI with logical module names resolved to ES modules through build configuration: numeric foreign functions and synchronous relational foreign predicates (zero/one/multiple result tuples), with per-argument in/out/inout modes and static input-binding checks.
 - Structured compiler IR and executable ES-module generation with statically imported FFI bindings, specialized per-rule head-projection kernels, and createEngine()/query() entrypoints.
 - Browser-safe runtime entrypoint (@aynayn/datalog/runtime) without Node.js built-in dependencies.
 
-This is an early prototype, not yet a complete or stable language implementation. Full proof trees, calibrated multivariate covariance models, tuple-level maintenance for newly enabled absences after deletions, fully fused join loops, async foreign calls, and further join-planner optimization remain in development.
+This is an early prototype, not yet a complete or stable language implementation. Full proof trees, calibrated multivariate covariance models, incremental maintenance for complex non-call negation, fully fused join loops, async foreign calls, and further join-planner optimization remain in development.
 
 ## Development
 

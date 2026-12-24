@@ -118,6 +118,9 @@ export class FixpointEngine {
   private readonly baseFacts=new Map<string,Map<string,readonly Term[]>>();
   private readonly proofs=new Map<string,Map<string,Map<string,readonly string[]>>>();
   private readonly absenceWatchers=new Map<string,Map<string,{predicate:string;tupleId:string;proofId:string}>>();
+  private readonly negationRuleDependencies=new Map<string,Set<number>>();
+  private readonly pendingNegationRules=new Set<number>();
+  private collectingNegationInvalidations=false;
   private readonly indexes=new Map<string,Map<number,Map<string,Set<string>>>>();
   private readonly strata:Map<string,number>;
   private readonly maxIterations:number;
@@ -176,21 +179,34 @@ export class FixpointEngine {
       this.evaluate();
       return {inserted,retracted,recomputed:"full"};
     }
-    if((inserted>0||retracted>0)&&this.hasNegation&&(retracted>0||this.hasComplexNegation)){
+    if((inserted>0||retracted>0)&&this.hasNegation&&this.hasComplexNegation){
       const changed=new Set([...insertedFacts.map((fact)=>fact.predicate+"/"+fact.args.length),...(changes.delete??[]).map((fact)=>fact.predicate+"/"+fact.args.length)]);
       this.rebuildAffectedPredicates(changed);
       return {inserted,retracted,recomputed:"dependency-directed"};
     }
-    if(insertedFacts.length&&this.hasNegation){
+    if((inserted>0||retracted>0)&&this.hasNegation){
       this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
-      const delta=new Map<string,Map<string,readonly Term[]>>();
-      for(const fact of insertedFacts){
-        const relation=fact.predicate+"/"+fact.args.length,id=JSON.stringify(fact.args);
-        if(this.addFact(fact.args,relation,["input:"+relation+":"+id])){
-          const rows=delta.get(relation)??new Map<string,readonly Term[]>();rows.set(id,fact.args);delta.set(relation,rows);
+      this.collectingNegationInvalidations=true;
+      try{
+        if(removedSources.length)this.retractProvenanceSources(removedSources);
+        let delta=new Map<string,Map<string,readonly Term[]>>();
+        for(const fact of insertedFacts){
+          const relation=fact.predicate+"/"+fact.args.length,id=JSON.stringify(fact.args);
+          if(this.addFact(fact.args,relation,["input:"+relation+":"+id])){
+            const rows=delta.get(relation)??new Map<string,readonly Term[]>();rows.set(id,fact.args);delta.set(relation,rows);
+          }
         }
-      }
-      if(delta.size)this.evaluateIncremental(delta);
+        let rounds=0;
+        while(delta.size||this.pendingNegationRules.size){
+          if(++rounds>this.maxIterations)throw new Error("Tuple-directed negation update limit exceeded");
+          if(this.pendingNegationRules.size){
+            const pending=[...this.pendingNegationRules].sort((a,b)=>(this.strata.get(key(this.rules[a]!.head))??0)-(this.strata.get(key(this.rules[b]!.head))??0)||a-b);
+            this.pendingNegationRules.clear();
+            for(const ruleIndex of pending){const rule=this.rules[ruleIndex];if(rule){this.stats.ruleVariants++;this.deriveRule(rule,ruleIndex,undefined,delta);}}
+          }
+          if(delta.size){const currentDelta=delta;delta=new Map();this.evaluateIncremental(currentDelta);}
+        }
+      }finally{this.collectingNegationInvalidations=false;}
       return {inserted,retracted,recomputed:"tuple-directed"};
     }
     if(removedSources.length)this.retractProvenanceSources(removedSources);
@@ -241,6 +257,11 @@ export class FixpointEngine {
     const rows=this.relations.get(predicate),tuple=rows?.get(tupleId);
     if(!rows||!tuple)return;
     rows.delete(tupleId);
+    if(this.collectingNegationInvalidations&&this.hasNegation){
+      const separator=predicate.lastIndexOf("/"),goal:Goal={kind:"call",predicate:{name:predicate.slice(0,separator),args:tuple}};
+      const token="absence:"+groundedGoalIdentity(goal,new Map());
+      for(const ruleIndex of this.negationRuleDependencies.get(token)??[])this.pendingNegationRules.add(ruleIndex);
+    }
     const relationIndexes=this.indexes.get(predicate);
     tuple.forEach((term,position)=>{
       const positionIndex=relationIndexes?.get(position),ids=positionIndex?.get(termKey(term));
@@ -255,7 +276,7 @@ export class FixpointEngine {
     rows.set(JSON.stringify(tuple),tuple);this.baseFacts.set(relation,rows);
   }
   private rebuildFromBaseFacts():void{
-    this.relations.clear();this.proofs.clear();this.absenceWatchers.clear();this.indexes.clear();this.evaluated=false;
+    this.relations.clear();this.proofs.clear();this.absenceWatchers.clear();this.negationRuleDependencies.clear();this.pendingNegationRules.clear();this.indexes.clear();this.evaluated=false;
     for(const [relation,rows] of this.baseFacts){
       for(const [id,tuple] of rows)this.addFact(tuple,relation,["input:"+relation+":"+id]);
     }
@@ -442,7 +463,7 @@ export class FixpointEngine {
     overrides:GoalRelationOverrides|undefined,
     deltaTarget:Map<string,Map<string,readonly Term[]>>|undefined
   ):void{
-    for(const proof of this.solveProofGoals(rule.body,{substitution:new Map(),provenance:new Set()},0,overrides)){
+    for(const proof of this.solveProofGoals(rule.body,{substitution:new Map(),provenance:new Set()},0,overrides,undefined,ruleIndex)){
       const evaluator=this.headEvaluators.get(ruleIndex);
       const tuple=evaluator
         ? (this.stats.compiledHeadEvaluations++,evaluator(proof.substitution,reify))
@@ -642,7 +663,7 @@ export class FixpointEngine {
       planned.splice(start,segment.length,...segment);start=end;
     }
     return planned.map((goal)=>goal.kind==="call"?key(goal.predicate):goal.kind);
-  }  private *solveProofGoals(goals:readonly Goal[],state:ProofState,depth:number,relationOverrides?:GoalRelationOverrides,remainingMask?:number):Iterable<ProofState>{
+  }  private *solveProofGoals(goals:readonly Goal[],state:ProofState,depth:number,relationOverrides?:GoalRelationOverrides,remainingMask?:number,ruleIndex?:number):Iterable<ProofState>{
     if(depth>512)throw new Error("Maximum query goal depth exceeded");
     const useMask=goals.length<=30;
     const activeMask=useMask?(remainingMask??((1<<goals.length)-1)):0;
@@ -664,7 +685,7 @@ export class FixpointEngine {
     const goal=goals[goalIndex];if(!goal)return;
     const nextMask=useMask?activeMask&~(1<<goalIndex):0;
     const rest=useMask?goals:[...goals.slice(0,goalIndex),...goals.slice(goalIndex+1)];
-    const continueWith=(next:ProofState)=>useMask?this.solveProofGoals(goals,next,depth,relationOverrides,nextMask):this.solveProofGoals(rest,next,depth,relationOverrides);
+    const continueWith=(next:ProofState)=>useMask?this.solveProofGoals(goals,next,depth,relationOverrides,nextMask,ruleIndex):this.solveProofGoals(rest,next,depth,relationOverrides,undefined,ruleIndex);
     if(goal.kind==="unify"){
       const next=unify(goal.left,goal.right,state.substitution);if(next)yield* continueWith({...state,substitution:next});return;
     }
@@ -684,6 +705,10 @@ export class FixpointEngine {
     if(goal.kind==="not"){
       const vars=new Set<string>();collectVariables(goal.goal,vars);
       for(const name of vars)if(!isGround({kind:"variable",name},state.substitution))throw new Error("Negation requires all variables to be ground");
+      if(ruleIndex!==undefined&&goal.goal.kind==="call"){
+        const token="absence:"+groundedGoalIdentity(goal.goal,state.substitution),rules=this.negationRuleDependencies.get(token)??new Set<number>();
+        rules.add(ruleIndex);this.negationRuleDependencies.set(token,rules);
+      }
       const found=this.solveProofGoals([goal.goal],{substitution:new Map(state.substitution),provenance:new Set()},depth+1)[Symbol.iterator]().next();
       if(found.done){
         const absence="absence:"+groundedGoalIdentity(goal.goal,state.substitution);
