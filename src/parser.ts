@@ -52,8 +52,9 @@ class Lexer {
   private advance(): string { const c = this.source[this.offset++]!; if (c === "\n") { this.line++; this.column = 1; } else this.column++; return c; }
 }
 export class Parser {
-  private lexer!: Lexer; private current!: Token;
-  parse(source: string): Program {
+  private lexer!: Lexer; private current!: Token; private sourceFile: string | undefined;
+  parse(source: string, sourceFile?: string): Program {
+    this.sourceFile = sourceFile;
     this.lexer = new Lexer(source); this.current = this.lexer.next(); const clauses: Clause[] = []; const directives: Predicate[] = [];
     while (this.current.kind !== "eof") {
       if (this.accept(":-")) { directives.push(this.parsePredicate()); this.expect("."); }
@@ -120,6 +121,6 @@ export class Parser {
   }  private accept(value: string): boolean { if (this.current.value !== value) return false; this.advance(); return true; }
   private expect(value: string): void { if (!this.accept(value)) throw new ParseError(`Expected ${value}, got ${this.current.value || "end of input"}`, this.location()); }
   private advance(): void { this.current = this.lexer.next(); }
-  private location(): SourceLocation { return { offset: this.current.offset, line: this.current.line, column: this.current.column }; }
+  private location(): SourceLocation { return { offset: this.current.offset, line: this.current.line, column: this.current.column, ...(this.sourceFile ? { file: this.sourceFile } : {}) }; }
 }
-export function parse(source: string): Program { return new Parser().parse(source); }
+export function parse(source: string, sourceFile?: string): Program { return new Parser().parse(source, sourceFile); }

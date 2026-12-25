@@ -20,4 +20,4 @@ export type ArithmeticExpression =
   | { readonly kind: "unary"; readonly operator: "+" | "-"; readonly operand: ArithmeticExpression };
 export interface Clause { readonly head: Predicate; readonly body: readonly Goal[]; readonly source: SourceLocation }
 export interface Program { readonly clauses: readonly Clause[]; readonly directives: readonly Predicate[] }
-export interface SourceLocation { readonly offset: number; readonly line: number; readonly column: number }
+export interface SourceLocation { readonly offset: number; readonly line: number; readonly column: number; readonly file?: string }

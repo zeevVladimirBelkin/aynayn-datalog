@@ -14,6 +14,66 @@ export interface ProgramIR {
 export interface CompileOptions { readonly foreignModules?: Readonly<Record<string,string>>; readonly runtimeModule?: string }
 export class CompileError extends Error { constructor(message:string){super(message);this.name="CompileError";} }
 
+function jsonTerm(value:unknown, file:string, predicate:string):Term {
+  if(typeof value==="string")return {kind:"string",value};
+  if(typeof value==="number"&&Number.isFinite(value))return {kind:"number",value};
+  if(typeof value==="boolean")return {kind:"atom",value:String(value)};
+  if(value===null)return {kind:"atom",value:"null"};
+  if(Array.isArray(value))return {kind:"list",items:value.map((item)=>jsonTerm(item,file,predicate))};
+  throw new CompileError("Unsupported JSON value for predicate "+predicate+" in "+file);
+}
+function jsonFacts(source:string,file:string):Program {
+  let data:unknown;
+  try { data=JSON.parse(source.replace(/^\uFEFF/,"")); }
+  catch(error){throw new CompileError("Invalid JSON in "+file+": "+(error instanceof Error?error.message:String(error)));}
+  if(!data||typeof data!=="object"||Array.isArray(data))throw new CompileError("JSON facts file "+file+" must contain an object keyed by predicate name");
+  const clauses:Program["clauses"][number][]=[];
+  for(const [name,entries] of Object.entries(data as Record<string,unknown>)){
+    if(!/^[a-z][A-Za-z0-9_]*$/.test(name))throw new CompileError("Invalid predicate name "+JSON.stringify(name)+" in "+file);
+    if(!Array.isArray(entries))throw new CompileError("JSON facts for "+name+" in "+file+" must be an array");
+    const marker=source.indexOf(JSON.stringify(name)), prefix=marker<0?"":source.slice(0,marker);
+    const line=(prefix.match(/\n/g)?.length??0)+1, lastNewline=prefix.lastIndexOf("\n"), column=marker<0?1:marker-lastNewline;
+    for(const entry of entries){
+      const args=Array.isArray(entry)?entry.map((item)=>jsonTerm(item,file,name)):[jsonTerm(entry,file,name)];
+      clauses.push({head:{name,args},body:[],source:{offset:Math.max(0,marker),line,column,file}});
+    }
+  }
+  return {clauses,directives:[]};
+}
+/** Loads a source file and its compile-time consult dependencies into one AST. */
+export async function loadProgramFile(entryFile:string):Promise<Program>{
+  const {readFile,realpath}=await import("node:fs/promises");
+  const {dirname,extname,resolve}=await import("node:path");
+  const clauses:Program["clauses"][number][]=[], directives:Predicate[]=[];
+  const loaded=new Set<string>(), active:string[]=[];
+  const visit=async(requestedPath:string):Promise<void>=>{
+    const file=await realpath(resolve(requestedPath));
+    if(active.includes(file))throw new CompileError("Cyclic consult dependency: "+[...active,file].join(" -> "));
+    if(loaded.has(file))return;
+    const extension=extname(file).toLowerCase();
+    if(extension!==".pl"&&extension!==".json")throw new CompileError("Unsupported consult file type "+(extension||"(no extension)")+": "+file);
+    active.push(file);
+    try{
+      const source=await readFile(file,"utf8");
+      if(extension===".json") clauses.push(...jsonFacts(source,file).clauses);
+      else{
+        const program=parse(source.replace(/^\uFEFF/,""),file);
+        for(const directive of program.directives){
+          if(directive.name!=="consult"){directives.push(directive);continue;}
+          if(directive.args.length!==1)throw new CompileError("consult/1 expected in "+file);
+          const target=directive.args[0]!;
+          if(target.kind!=="string"&&target.kind!=="atom")throw new CompileError("consult/1 path must be a string or atom in "+file);
+          await visit(resolve(dirname(file),target.value));
+        }
+        clauses.push(...program.clauses);
+      }
+      loaded.add(file);
+    }finally{active.pop();}
+  };
+  await visit(entryFile);
+  return {clauses,directives};
+}
+
 function variables(term:Term, output:Set<string>):void {
   if(term.kind==="variable" && term.name!=="_") output.add(term.name);
   else if(term.kind==="compound") term.args.forEach((x)=>variables(x,output));
@@ -86,6 +146,7 @@ function validateStratification(edges:ProgramIR["dependencies"]):void {
 }
 export function compileToIR(source:string,options:CompileOptions={}):ProgramIR {
   const program=parse(source);
+  if(program.directives.some((directive)=>directive.name==="consult"))throw new CompileError("consult/1 is a compile-time file directive; use compileFileToIR()");
   const foreignFunctions=readForeignDeclarations(program);
   const foreignPredicates=readForeignPredicateDeclarations(program);
   validateSafety(program,new Map(foreignPredicates.map((declaration)=>[declaration.name+"/"+declaration.argumentTypes.length,declaration.argumentModes])));
@@ -98,6 +159,20 @@ export function compileToIR(source:string,options:CompileOptions={}):ProgramIR {
   const deps=dependencies(program);validateStratification(deps);
   return {irVersion:1,clauses:program.clauses,directives:program.directives,foreignFunctions,foreignPredicates,dependencies:deps};
 }
+export async function compileFileToIR(entryFile:string,options:CompileOptions={}):Promise<ProgramIR> {
+  const program=await loadProgramFile(entryFile);
+  const foreignFunctions=readForeignDeclarations(program), foreignPredicates=readForeignPredicateDeclarations(program);
+  validateSafety(program,new Map(foreignPredicates.map((d)=>[d.name+"/"+d.argumentTypes.length,d.argumentModes])));
+  for(const declaration of foreignPredicates){
+    const id=declaration.name+"/"+declaration.argumentTypes.length;
+    if(program.clauses.some((clause)=>predicateKey(clause.head)===id))throw new CompileError("Foreign predicate conflicts with a local predicate: "+id);
+  }
+  validateProgramTypes(program,foreignFunctions,foreignPredicates);
+  for(const fn of [...foreignFunctions,...foreignPredicates])if(!options.foreignModules?.[fn.module])throw new CompileError("Missing build configuration for foreign module "+fn.module);
+  const deps=dependencies(program);validateStratification(deps);
+  return {irVersion:1,clauses:program.clauses,directives:program.directives,foreignFunctions,foreignPredicates,dependencies:deps};
+}
+
 export function emitJavaScriptModule(ir:ProgramIR,options:CompileOptions):string {
   const imports=new Map<string,string>();
   for(const fn of [...ir.foreignFunctions,...ir.foreignPredicates]){const specifier=options.foreignModules?.[fn.module];if(!specifier)throw new CompileError(`Missing build configuration for foreign module ${fn.module}`);imports.set(fn.module,specifier);}

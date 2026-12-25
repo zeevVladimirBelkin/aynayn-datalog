@@ -42,6 +42,14 @@ The current code generator emits an executable ES module that:
 
 For each rule, the generator emits a specialized JavaScript head-projection kernel. Ground head terms are emitted as constants; variable-bearing compound/list terms are projected through the runtime reifier. Body-goal projection and tuple-matcher kernels, as well as generated wrappers around the join-selection loop, were prototyped and benchmarked but removed: they added dispatch/allocation overhead and did not consistently improve throughput. Body calls therefore use the shared runtime reifier, hash-index lookup, and unifier. The runtime planner dynamically chooses the most selective eligible positive relation call using current bindings and delta status; negation, arithmetic, comparisons, built-ins, and foreign predicates remain ordering barriers. Goal continuations use a bit mask for rules with up to 30 body goals, avoiding a fresh remainder array at each step; longer rules retain the general array fallback. Candidate tuples are streamed from relation indexes instead of first materializing a result array. Fully fused join loops and cost-specialized index probes remain possible future optimizations, but are not justified until repeatable benchmarks show a clear benefit.
 
+### 3.1 Compile-time source loading
+
+compileFileToIR(entryFile, options) is the Node.js file-based compilation entrypoint. It expands consult(Path) before semantic analysis and code generation. Paths are resolved relative to the file containing the directive. .pl files may consult other .pl or .json files; JSON files contain fact objects keyed by predicate name. Loading is compile-time only: generated modules contain the merged clauses and no filesystem loader.
+
+A JSON property value must be an array. Each scalar array entry creates a unary fact; each array entry creates a fact whose elements are its arguments. Strings become Datalog strings, finite numbers become numeric terms, booleans become true/false atoms, null becomes the null atom, and nested arrays become Datalog lists. Objects and non-finite numbers are rejected. This convention also permits a list-valued argument by nesting its array inside a row array.
+
+The loader resolves canonical paths, loads each file once, detects active dependency cycles, and records the originating file and approximate source location on each clause. Non-consult directives are retained and validated normally. The source-string compileToIR() API does not access the filesystem and rejects consult/1; use compileFileToIR() for file-based programs.
+
 ## 4. Foreign-function interface
 
 Programs may declare logical foreign-module names and foreign functions. Physical module resolution belongs to build configuration, not to the Datalog source.

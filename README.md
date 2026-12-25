@@ -17,6 +17,7 @@ AynAyn Datalog is a general-purpose declarative rule engine intended for Node.js
 - Semi-naive fixpoint evaluation with extensional/derived predicate separation, delta variants for recursive joins, and evaluation statistics.
 - External fact updates through applyChanges(): positive-program insertions propagate only new deltas; deletions retract dependent proof supports while preserving alternative derivations; simple ground-call negation uses exact absence-token watchers for both insertions and deletions, waking only rules that tested the changed absence; complex negation retains dependency-closure recomputation.
 - JavaScript FFI with logical module names resolved to ES modules through build configuration: numeric foreign functions and synchronous relational foreign predicates (zero/one/multiple result tuples), with per-argument in/out/inout modes and static input-binding checks.
+- Compile-time consult/1 for relative .pl and JSON fact files, with recursive loading, duplicate suppression, cycle detection, source-file locations, and a unified AST.
 - Structured compiler IR and executable ES-module generation with statically imported FFI bindings, specialized per-rule head-projection kernels, and createEngine()/query() entrypoints.
 - Browser-safe runtime entrypoint (@aynayn/datalog/runtime) without Node.js built-in dependencies.
 
@@ -31,6 +32,8 @@ npm install
 npm test
 npm run build
 ~~~
+
+File-based compilation uses compileFileToIR(path). The directive consult('relative/path.pl') or consult('facts.json') is expanded at compile time only. JSON objects map predicate names to arrays: scalar entries create unary facts and array entries create multi-argument facts. Strings, finite numbers, booleans, null, and nested arrays are supported as values. The in-memory compileToIR(source) API intentionally does not resolve file directives.
 
 See [SPEC.md](SPEC.md) for the evolving language and runtime specification.
 
