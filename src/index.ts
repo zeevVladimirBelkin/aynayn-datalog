@@ -6,3 +6,4 @@ export * from "./fixpoint.js";
 export * from "./ffi.js";
 export * from "./compiler.js";
 export * from "./types.js";
+export * from "./references.js";

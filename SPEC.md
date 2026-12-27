@@ -117,6 +117,28 @@ The runtime must support application-specific predicates that expose structured 
 
 The core engine must not hard-code linguistic implementations. Applications provide domain-specific built-ins through the FFI or runtime registrations.
 
+### 6.1 Opaque references and morphological analyses
+
+The runtime exports `referenceField`, a reusable relational foreign predicate implementing `ref_field(Reference, Field, Value)`. Declare it with `foreign_predicate(module, ref_field, [ref(any), atom, term], [pure, nondeterministic, mode([in, out, out]), export(referenceField)])`; map the logical module to `@aynayn/datalog/runtime` in build configuration (or to an application module that re-exports this helper). A bound Field reads that property; an unbound Field enumerates the object's own enumerable data properties. Only own data properties are exposed: inherited properties and accessors/getters are ignored, so field lookup does not execute application code. Primitive values map to Datalog strings, numbers, and true/false/null atoms; arrays map recursively to Datalog lists; nested objects become opaque `ref(object)` references; an existing external reference is preserved. Unsupported values and circular arrays are rejected.
+
+The runtime also exports `createMorphAnalysis()` and the `MorphAnalysisData` / `MorphAnalysisRef` types. A morphological analysis is a separate immutable `ref(morph_analysis)` linked to its source `ref(token)`. Its common envelope contains an ID, language code, optional lemma and part of speech, a source label, and an extensible `features` record. Feature names and values are not prescribed by the engine: language-specific grammars can use categories such as case, state, binyan, stem_class, person, aspect, or their own vocabulary. Feature values are scalar strings, finite numbers, booleans, null, or arrays of those values. The analysis model deliberately does not modify the source token and permits multiple analyses for one token.
+
+Example rule layer:
+
+~~~prolog
+:- foreign_module(morphology).
+:- foreign_predicate(morphology, ref_field, [ref(any), atom, term], [pure, nondeterministic, mode([in, out, out]), export(referenceField)]).
+
+analysis_token(Analysis, Token) :- analysis(Analysis), ref_field(Analysis, token, Token).
+analysis_lemma(Analysis, Lemma) :- analysis(Analysis), ref_field(Analysis, lemma, Lemma).
+analysis_feature(Analysis, Name, Value) :-
+    analysis(Analysis),
+    ref_field(Analysis, features, Features),
+    ref_field(Features, Name, Value).
+~~~
+
+This keeps the Datalog language generic: applications can define convenient domain predicates in ordinary rules without adding one FFI export for every token or morphology field.
+
 ## 7. Weighted semantics
 
 ### 7.1 Log-linear candidate scoring

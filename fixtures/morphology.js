@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: MPL-2.0
 import { externalRef, getExternalValue } from "../dist/index.js";
+import { referenceField } from "../dist/references.js";
+
+export { referenceField };
 
 export function vowelConfidence(token, position) {
   return token === "كبير" && position === 2 ? 0.93 : 0.5;

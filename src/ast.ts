@@ -7,9 +7,9 @@ export type Term =
   | { readonly kind: "list"; readonly items: readonly Term[]; readonly tail?: Term }
   | ExternalReferenceTerm;
 
-export interface ExternalReferenceTerm {
+export interface ExternalReferenceTerm<Type extends string = string> {
   readonly kind: "reference";
-  readonly type: string;
+  readonly type: Type;
   readonly id: string;
   readonly value: object;
 }
@@ -17,7 +17,7 @@ export interface ExternalReferenceTerm {
 const generatedReferenceIds = new WeakMap<object, string>();
 let nextGeneratedReferenceId = 1;
 
-export function externalRef<T extends object>(type: string, value: T, id?: string): ExternalReferenceTerm {
+export function externalRef<T extends object, Type extends string>(type: Type, value: T, id?: string): ExternalReferenceTerm<Type> {
   if (typeof type !== "string" || !/^[a-z][A-Za-z0-9_]*$/.test(type)) throw new TypeError("External reference type must be a lowercase identifier");
   if (value === null || typeof value !== "object") throw new TypeError("External references require an object value");
   if (id !== undefined && typeof id !== "string") throw new TypeError("External reference ID must be a string");
