@@ -25,7 +25,7 @@ function list(term: Term | undefined, description: string): readonly Term[] {
   return term.items;
 }
 function typeName(term:Term):string{
-  if(term.kind==="compound"&&term.functor==="list"&&term.args.length===1)return "list("+typeName(term.args[0]!)+")";
+  if(term.kind==="compound"&&(term.functor==="list"||term.functor==="ref")&&term.args.length===1)return term.functor+"("+typeName(term.args[0]!)+")";
   return atom(term,"type name");
 }
 function optionNames(term: Term, allowMode=false): { flags: Set<string>; exportName?: string } {
@@ -51,8 +51,8 @@ export function readForeignDeclarations(program: Program): ForeignFunctionDeclar
     if (directive.args.length !== 5) throw new Error("foreign_function/5 expected");
     const module = atom(directive.args[0], "logical module name");
     const name = atom(directive.args[1], "function name");
-    const argumentTypes = list(directive.args[2], "argument types").map((x) => atom(x, "argument type"));
-    const returnType = atom(directive.args[3], "return type");
+    const argumentTypes = list(directive.args[2], "argument types").map(typeName);
+    const returnType = typeName(directive.args[3]!);
     const { flags, exportName } = optionNames(directive.args[4]!);
     declarations.push({
       module, name, exportName: exportName ?? name, argumentTypes, returnType,

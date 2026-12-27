@@ -1,4 +1,4 @@
-﻿import type { ArithmeticExpression, Clause, Goal, Predicate, Program, Term } from "./ast.js";
+﻿import { bindingsIdentity, type ArithmeticExpression, type Clause, type Goal, type Predicate, type Program, type Term } from "./ast.js";
 import { parse } from "./parser.js";
 
 export type Substitution = Map<string, Term>;
@@ -30,6 +30,7 @@ export function unify(left: Term, right: Term, input: Substitution): Substitutio
     if (a.kind === "atom" && b.kind === "atom" && a.value === b.value) continue;
     if (a.kind === "string" && b.kind === "string" && a.value === b.value) continue;
     if (a.kind === "number" && b.kind === "number" && a.value === b.value) continue;
+    if (a.kind === "reference" && b.kind === "reference" && a.type === b.type && a.id === b.id) continue;
     if (a.kind === "compound" && b.kind === "compound" && a.functor === b.functor && a.args.length === b.args.length) { for (let i=0;i<a.args.length;i++) pending.push([a.args[i]!,b.args[i]!]); continue; }
     if (a.kind === "list" && b.kind === "list" && a.items.length === b.items.length && Boolean(a.tail) === Boolean(b.tail)) { for (let i=0;i<a.items.length;i++) pending.push([a.items[i]!,b.items[i]!]); if (a.tail && b.tail) pending.push([a.tail,b.tail]); continue; }
     return null;
@@ -71,6 +72,7 @@ function termToJs(term:Term, substitution:Substitution):unknown {
   const value=reify(term,substitution);
   if(value.kind==="atom" || value.kind==="string")return value.value;
   if(value.kind==="number")return value.value;
+  if(value.kind==="reference")return value.value;
   if(value.kind==="list")return value.items.map((x)=>termToJs(x,substitution));
   if(value.kind==="compound")return {functor:value.functor,args:value.args.map((x)=>termToJs(x,substitution))};
   throw new Error("Foreign function arguments must be ground");
@@ -128,7 +130,7 @@ export class ReferenceInterpreter {
     for(const s of this.solve(goals,new Map(),0)) {
       if(count++ >= this.maxSolutions) throw new Error("Maximum query solution count exceeded");
       const bindings:Record<string,Term>={}; for(const name of variables) { const value=reify({kind:"variable",name},s); if(value.kind!=="variable" || value.name!==name) bindings[name]=value; }
-      const key=JSON.stringify(bindings); if(!seen.has(key)){seen.add(key);results.push({bindings});}
+      const key=bindingsIdentity(bindings); if(!seen.has(key)){seen.add(key);results.push({bindings});}
     }
     return results;
   }

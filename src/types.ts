@@ -3,7 +3,7 @@ import type { ArithmeticExpression, Goal, Program, Term } from "./ast.js";
 import type { ForeignFunctionDeclaration, ForeignPredicateDeclaration } from "./ffi.js";
 
 export type DatalogType = "any" | "term" | "atom" | "string" | "number" | "integer" | "float" | "boolean" | "list";
-export type DatalogTypeSpec = DatalogType | { readonly kind: "list"; readonly item: DatalogTypeSpec } | { readonly kind: "variable"; readonly name: string };
+export type DatalogTypeSpec = DatalogType | { readonly kind: "list"; readonly item: DatalogTypeSpec } | { readonly kind: "reference"; readonly name: string } | { readonly kind: "variable"; readonly name: string };
 export type PredicateTypeSignatures = ReadonlyMap<string, readonly DatalogTypeSpec[]>;
 
 export class TypeCheckError extends Error {
@@ -12,6 +12,9 @@ export class TypeCheckError extends Error {
 const supported=new Set<DatalogType>(["any","term","atom","string","number","integer","float","boolean","list"]);
 function isListSpec(type:DatalogTypeSpec):type is {readonly kind:"list";readonly item:DatalogTypeSpec}{
   return typeof type==="object"&&type.kind==="list";
+}
+function isReferenceSpec(type:DatalogTypeSpec):type is {readonly kind:"reference";readonly name:string}{
+  return typeof type==="object"&&type.kind==="reference";
 }
 function isTypeVariable(type:DatalogTypeSpec):type is {readonly kind:"variable";readonly name:string}{
   return typeof type==="object"&&type.kind==="variable";
@@ -41,14 +44,19 @@ function resolveType(type:DatalogTypeSpec,bindings:TypeBindings,seen=new Set<str
   return isListSpec(type)?{kind:"list",item:resolveType(type.item,bindings,seen)}:type;
 }
 function typeLabel(type:DatalogTypeSpec):string{
-  return isListSpec(type)?"list("+typeLabel(type.item)+")":isTypeVariable(type)?type.name:type;
+  return isListSpec(type)?"list("+typeLabel(type.item)+")":isReferenceSpec(type)?"ref("+type.name+")":isTypeVariable(type)?type.name:type;
 }
 function parseType(term:Term):DatalogTypeSpec {
   if(term.kind==="variable")return {kind:"variable",name:term.name};
   if(term.kind==="compound"&&term.functor==="list"&&term.args.length===1){
     return {kind:"list",item:parseType(term.args[0]!)};
   }
-  if(term.kind!=="atom"&&term.kind!=="string")throw new TypeCheckError("Type names must be atoms, strings, variables, or list(Type)");
+  if(term.kind==="compound"&&term.functor==="ref"&&term.args.length===1){
+    const name=term.args[0]!;
+    if((name.kind!=="atom"&&name.kind!=="string")||!/^[a-z][A-Za-z0-9_]*$/.test(name.value))throw new TypeCheckError("ref(Type) requires a lowercase nominal type name");
+    return {kind:"reference",name:name.value};
+  }
+  if(term.kind!=="atom"&&term.kind!=="string")throw new TypeCheckError("Type names must be atoms, strings, variables, list(Type), or ref(Type)");
   if(!supported.has(term.value as DatalogType))throw new TypeCheckError("Unsupported Datalog type: "+term.value);
   return term.value as DatalogType;
 }
@@ -56,6 +64,7 @@ function typeOf(term:Term):DatalogTypeSpec {
   if(term.kind==="atom")return term.value==="true"||term.value==="false"?"boolean":"atom";
   if(term.kind==="string")return "string";
   if(term.kind==="number")return Number.isInteger(term.value)?"integer":"float";
+  if(term.kind==="reference")return {kind:"reference",name:term.type};
   if(term.kind==="list"){
     if(term.items.length===0)return {kind:"list",item:"any"};
     let itemType=typeOf(term.items[0]!);
@@ -66,6 +75,9 @@ function typeOf(term:Term):DatalogTypeSpec {
 }function compatible(actual:DatalogTypeSpec,expected:DatalogTypeSpec):boolean {
   if(isTypeVariable(actual)||isTypeVariable(expected))return true;
   if(actual==="any"||expected==="any"||expected==="term")return true;
+  if(isReferenceSpec(actual)||isReferenceSpec(expected)){
+    return isReferenceSpec(actual)&&isReferenceSpec(expected)&&(expected.name==="any"||actual.name===expected.name);
+  }
   if(isListSpec(expected)){
     if(actual==="list")return true;
     return isListSpec(actual)&&compatible(actual.item,expected.item);
@@ -150,8 +162,12 @@ export function validateProgramTypes(program:Program,foreign:readonly ForeignFun
   const foreignMap=new Map(foreign.map((fn)=>[fn.name+"/"+fn.argumentTypes.length,fn]));
   const foreignPredicateMap=new Map(foreignPredicates.map((fn)=>[fn.name+"/"+fn.argumentTypes.length,fn]));
   const validType=(value:string):DatalogTypeSpec=>{
-    const nested=/^list\((.+)\)$/.exec(value);
-    if(nested)return {kind:"list",item:validType(nested[1]!)};
+    const nested=/^(list|ref)\((.+)\)$/.exec(value);
+    if(nested){
+      if(nested[1]==="list")return {kind:"list",item:validType(nested[2]!)};
+      if(!/^[a-z][A-Za-z0-9_]*$/.test(nested[2]!))throw new TypeCheckError("Invalid nominal reference type: "+value);
+      return {kind:"reference",name:nested[2]!};
+    }
     if(!supported.has(value as DatalogType))throw new TypeCheckError("Unsupported foreign function or predicate type: "+value);
     return value as DatalogType;
   };
