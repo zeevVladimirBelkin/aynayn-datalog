@@ -1,5 +1,6 @@
 import { bindingsIdentity, termIdentity, tupleIdentity, type ArithmeticExpression, type Clause, type Goal, type Predicate, type Program, type Term } from "./ast.js";
 import { parse } from "./parser.js";
+import { emptyFDState, postFDConstraint, propagateFDConstraints, type FiniteDomainState } from "./constraints.js";
 import { addDisequalityConstraint, evaluateArithmetic, isGround, propagateDisequalityConstraints, reify, unify, type DisequalityConstraint, type QueryResult, type Substitution } from "./interpreter.js";
 import { scoreCandidates, type CandidateEvidence, type CandidateScore } from "./weighted.js";
 import { readPredicateTypeSignatures, validatePredicateArguments, type PredicateTypeSignatures } from "./types.js";
@@ -26,6 +27,9 @@ export interface FixpointEvaluationStats {
   readonly candidateFactsExamined: number;
   readonly newFactsOrProofs: number;
   readonly compiledHeadEvaluations: number;
+  readonly memoizationHits: number;
+  readonly memoizationMisses: number;
+  readonly memoizedPredicateRows: number;
 }
 type RelationRows = ReadonlyMap<string,readonly Term[]>;
 type GoalRelationOverrides = ReadonlyMap<Goal,RelationRows>;
@@ -35,6 +39,8 @@ export interface FixpointOptions {
   readonly maxProofsPerFact?: number;
   /** Tuple-only evaluation. Updates rebuild the closure; proof queries and weighted ranking are unavailable. */
   readonly provenance?: "full" | "none";
+  /** Disable memoization of predicates declared pure (primarily for benchmarking). */
+  readonly memoizePurePredicates?: boolean;
   readonly foreignFunctions?: ReadonlyMap<string, (...args: unknown[]) => unknown>;
   readonly foreignPredicates?: ReadonlyMap<string, ForeignPredicate>;
   readonly foreignPredicateModes?: ReadonlyMap<string, readonly ForeignArgumentMode[]>;
@@ -44,6 +50,29 @@ interface ProofState {
   readonly substitution: Substitution;
   readonly provenance: ReadonlySet<string>;
   readonly constraints?: readonly DisequalityConstraint[];
+  readonly fd?: FiniteDomainState;
+}
+function declaredPureForeignPredicateModes(program:Program):Map<string,readonly ForeignArgumentMode[]>{
+  const result=new Map<string,readonly ForeignArgumentMode[]>();
+  for(const directive of program.directives){
+    if(directive.name!=="foreign_predicate"||directive.args.length!==4)continue;
+    const name=directive.args[1],types=directive.args[2],options=directive.args[3];
+    if(name?.kind!=="atom"&&name?.kind!=="string")continue;
+    if(types?.kind!=="list"||options?.kind!=="list")continue;
+    if(!options.items.some(option=>option.kind==="atom"&&option.value==="pure"))continue;
+    // Nondeterministic enumerators may expand a cheap selective lookup into a
+    // large relation. Require an explicit `table` opt-in for those predicates;
+    // pure deterministic projections are memoized automatically.
+    const nondeterministic=options.items.some(option=>option.kind==="atom"&&option.value==="nondeterministic");
+    const explicitlyTabled=options.items.some(option=>option.kind==="atom"&&option.value==="table");
+    if(nondeterministic&&!explicitlyTabled)continue;
+    const mode=options.items.find(option=>option.kind==="compound"&&option.functor==="mode"&&option.args.length===1);
+    if(!mode||mode.kind!=="compound"||mode.args[0]?.kind!=="list")continue;
+    const modes=mode.args[0].items;
+    if(modes.length!==types.items.length||modes.some(item=>item.kind!=="atom"||!["in","out","inout"].includes(item.value)))continue;
+    result.set(name.value+"/"+types.items.length,modes.map(item=>(item as Extract<Term,{kind:"atom"}>).value as ForeignArgumentMode));
+  }
+  return result;
 }
 function key(predicate:Predicate):string{return `${predicate.name}/${predicate.args.length}`;}
 function termKey(term:Term):string{return termIdentity(term);}
@@ -83,7 +112,7 @@ function dependencies(program:Program):{from:string;to:string;negative:boolean}[
   const result:{from:string;to:string;negative:boolean}[]=[];
   const visit=(from:string,goal:Goal,negative:boolean):void=>{
     if(goal.kind==="call"){
-      if(key(goal.predicate)==="dif/2")return;
+      if(["dif/2","in/2","all_different/1","fd_eq/2","fd_neq/2","fd_lt/2","fd_le/2","fd_gt/2","fd_ge/2","fd_add/3","fd_sub/3","fd_mul/3","labeling/1"].includes(key(goal.predicate)))return;
       result.push({from,to:key(goal.predicate),negative});
     }
     else if(goal.kind==="not")visit(from,goal.goal,true);
@@ -179,6 +208,8 @@ export class FixpointEngine {
   private readonly foreignFunctions:ReadonlyMap<string,(...args:unknown[])=>unknown>;
   private readonly foreignPredicates:ReadonlyMap<string,ForeignPredicate>;
   private readonly foreignPredicateModes:NonNullable<FixpointOptions["foreignPredicateModes"]>;
+  private readonly pureForeignPredicateModes:ReadonlyMap<string,readonly ForeignArgumentMode[]>;
+  private readonly foreignPredicateMemo=new Map<string,readonly (readonly Term[])[]>();
   private readonly headEvaluators:NonNullable<FixpointOptions["headEvaluators"]>;
   private readonly predicateTypes:PredicateTypeSignatures;
   private readonly rules:readonly Clause[];
@@ -188,14 +219,16 @@ export class FixpointEngine {
   private factCount=0;
   private evaluated=false;
   private collectingStats=false;
-  private stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
+  private stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,memoizationHits:0,memoizationMisses:0,memoizedPredicateRows:0};
   constructor(program:Program,options:FixpointOptions={}){
     this.program=lowerLanguageSyntax(program);
     const normalizedProgram=this.program;
     this.maxIterations=options.maxIterations??1000;this.maxFacts=options.maxFacts??100000;
     this.maxProofsPerFact=options.maxProofsPerFact??128;
     this.trackProvenance=options.provenance!=="none";
-    this.foreignFunctions=options.foreignFunctions??new Map();this.foreignPredicates=options.foreignPredicates??new Map();this.foreignPredicateModes=options.foreignPredicateModes??new Map();this.headEvaluators=options.headEvaluators??new Map();this.strata=computeStrata(normalizedProgram);
+    this.foreignFunctions=options.foreignFunctions??new Map();this.foreignPredicates=options.foreignPredicates??new Map();this.foreignPredicateModes=options.foreignPredicateModes??new Map();
+    this.pureForeignPredicateModes=options.memoizePurePredicates===false?new Map():declaredPureForeignPredicateModes(normalizedProgram);
+    this.headEvaluators=options.headEvaluators??new Map();this.strata=computeStrata(normalizedProgram);
     const declarations=readLanguageDeclarations(normalizedProgram);this.declaredIndexes=declarations.indexes;this.functionalDependencies=declarations.dependencies;this.predicateModes=declarations.modes;
     this.predicateTypes=readPredicateTypeSignatures(normalizedProgram);
     this.rules=normalizedProgram.clauses.filter((x)=>x.body.length>0);
@@ -242,6 +275,7 @@ export class FixpointEngine {
       if(rows.has(id))continue;
       rows.set(id,fact.args);this.baseFacts.set(relation,rows);inserted++;insertedFacts.push(fact);
     }
+    if(inserted>0||retracted>0)this.foreignPredicateMemo.clear();
     if((inserted>0||retracted>0)&&!this.evaluated){
       if(retracted>0)this.rebuildFromBaseFacts();
       else for(const fact of insertedFacts){
@@ -262,7 +296,7 @@ export class FixpointEngine {
       return {inserted,retracted,recomputed:"dependency-directed"};
     }
     if((inserted>0||retracted>0)&&this.hasNegation){
-      this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
+      this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,memoizationHits:0,memoizationMisses:0,memoizedPredicateRows:0};
       this.collectingNegationInvalidations=true;
       try{
         if(removedSources.length)this.retractProvenanceSources(removedSources);
@@ -328,7 +362,7 @@ export class FixpointEngine {
         for(const [proofId,provenance] of [...supports])if(provenance.some((source)=>removed.has(source)))this.removeProofSupport(predicate,tupleId,proofId);
       }
     }
-    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
+    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,memoizationHits:0,memoizationMisses:0,memoizedPredicateRows:0};
   }
   private removeRelationTuple(predicate:string,tupleId:string):void{
     const rows=this.relations.get(predicate),tuple=rows?.get(tupleId);
@@ -399,7 +433,7 @@ export class FixpointEngine {
       this.proofs.delete(predicate);
       for(const [id,tuple] of this.baseFacts.get(predicate)??[])this.addFact(tuple,predicate,["input:"+predicate+":"+id]);
     }
-    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
+    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,memoizationHits:0,memoizationMisses:0,memoizedPredicateRows:0};
     this.collectingStats=true;
     const maxStratum=Math.max(0,...this.strata.values());
     for(let stratum=0;stratum<=maxStratum;stratum++){
@@ -438,7 +472,7 @@ export class FixpointEngine {
     return current;
   }
   private evaluateIncremental(initialDelta:Map<string,Map<string,readonly Term[]>>):void{
-    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
+    this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,memoizationHits:0,memoizationMisses:0,memoizedPredicateRows:0};
     this.collectingStats=true;
     const maxStratum=Math.max(0,...this.strata.values());
     for(let stratum=0;stratum<=maxStratum;stratum++){
@@ -473,7 +507,7 @@ export class FixpointEngine {
   }
   private ensureEvaluated():void{
     if(!this.evaluated){
-      this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0};
+      this.stats={iterations:0,ruleVariants:0,candidateFactsExamined:0,newFactsOrProofs:0,compiledHeadEvaluations:0,memoizationHits:0,memoizationMisses:0,memoizedPredicateRows:0};
       this.collectingStats=true;
       const maxStratum=Math.max(0,...this.strata.values());
       for(let stratum=0;stratum<=maxStratum;stratum++){
@@ -579,7 +613,7 @@ export class FixpointEngine {
     const results=this.queryProofResults(goalSource),seen=new Set<string>(),unique:QueryResult[]=[];
     for(const result of results){
       const id=bindingsIdentity(result.bindings)+"|"+JSON.stringify((result.constraints??[]).map(([left,right])=>[termKey(left),termKey(right)]));
-      if(!seen.has(id)){seen.add(id);unique.push({bindings:result.bindings,...(result.constraints?{constraints:result.constraints}:{})});}
+      if(!seen.has(id)){seen.add(id);unique.push({bindings:result.bindings,...(result.constraints?{constraints:result.constraints}:{}),...(result.finiteDomains?{finiteDomains:result.finiteDomains}:{})});}
     }
     return unique;
   }
@@ -598,8 +632,9 @@ export class FixpointEngine {
       const provenance=[...proof.provenance].sort();
       const constraints=(proof.constraints??[]).map(([left,right])=>[reify(left,proof.substitution),reify(right,proof.substitution)] as const);
       const constraintId=constraints.map(([left,right])=>[termKey(left),termKey(right)]);
-      const id=bindingsIdentity(bindings)+"|"+JSON.stringify(constraintId)+"|"+JSON.stringify(provenance);
-      if(!seen.has(id)){seen.add(id);results.push({bindings,...(constraints.length?{constraints}:{}),provenance});}
+      const finiteDomains=Object.fromEntries(proof.fd?.domains??[]);
+      const id=bindingsIdentity(bindings)+"|"+JSON.stringify(constraintId)+"|"+JSON.stringify(finiteDomains)+"|"+JSON.stringify(provenance);
+      if(!seen.has(id)){seen.add(id);results.push({bindings,...(constraints.length?{constraints}:{}),...(Object.keys(finiteDomains).length?{finiteDomains}:{}),provenance});}
     }
     return results;
   }
@@ -797,9 +832,9 @@ export class FixpointEngine {
     const planned=[...goals];
     let start=0;
     while(start<planned.length){
-      if(planned[start]!.kind!=="call" || ["member/2","true/0","fail/0","dif/2"].includes(key((planned[start] as Extract<Goal,{kind:"call"}>).predicate)) || this.foreignPredicates.has(key((planned[start] as Extract<Goal,{kind:"call"}>).predicate))){start++;continue;}
+      if(planned[start]!.kind!=="call" || ["member/2","true/0","fail/0","dif/2","in/2","all_different/1","fd_eq/2","fd_neq/2","fd_lt/2","fd_le/2","fd_gt/2","fd_ge/2","fd_add/3","fd_sub/3","fd_mul/3","labeling/1"].includes(key((planned[start] as Extract<Goal,{kind:"call"}>).predicate)) || this.foreignPredicates.has(key((planned[start] as Extract<Goal,{kind:"call"}>).predicate))){start++;continue;}
       let end=start;
-      while(end<planned.length&&planned[end]!.kind==="call"&&!["member/2","true/0","fail/0","dif/2"].includes(key((planned[end] as Extract<Goal,{kind:"call"}>).predicate)))end++;
+      while(end<planned.length&&planned[end]!.kind==="call"&&!["member/2","true/0","fail/0","dif/2","in/2","all_different/1","fd_eq/2","fd_neq/2","fd_lt/2","fd_le/2","fd_gt/2","fd_ge/2","fd_add/3","fd_sub/3","fd_mul/3","labeling/1"].includes(key((planned[end] as Extract<Goal,{kind:"call"}>).predicate)))end++;
       const segment=planned.slice(start,end) as Extract<Goal,{kind:"call"}>[];
       segment.sort((a,b)=>this.estimateCall(a.predicate,new Map())-this.estimateCall(b.predicate,new Map()));
       planned.splice(start,segment.length,...segment);start=end;
@@ -812,13 +847,13 @@ export class FixpointEngine {
     if(useMask?activeMask===0:goals.length===0){yield state;return;}
     let goalIndex=0;
     if(useMask)while((activeMask&(1<<goalIndex))===0)goalIndex++;
-    if(goals[goalIndex]!.kind==="call" && !["member/2","true/0","fail/0","dif/2"].includes(key((goals[goalIndex] as Extract<Goal,{kind:"call"}>).predicate)) && !this.foreignPredicates.has(key((goals[goalIndex] as Extract<Goal,{kind:"call"}>).predicate))){
+    if(goals[goalIndex]!.kind==="call" && !["member/2","true/0","fail/0","dif/2","in/2","all_different/1","fd_eq/2","fd_neq/2","fd_lt/2","fd_le/2","fd_gt/2","fd_ge/2","fd_add/3","fd_sub/3","fd_mul/3","labeling/1"].includes(key((goals[goalIndex] as Extract<Goal,{kind:"call"}>).predicate)) && !this.foreignPredicates.has(key((goals[goalIndex] as Extract<Goal,{kind:"call"}>).predicate))){
       const first=goals[goalIndex] as Extract<Goal,{kind:"call"}>;
       let best=Number.POSITIVE_INFINITY,bestIsDelta=false,selected=false;
       for(let i=goalIndex;i<goals.length;i++){
         if(useMask&&(activeMask&(1<<i))===0)continue;
         const candidate=goals[i]!;
-        if(candidate.kind!=="call" || ["member/2","true/0","fail/0","dif/2"].includes(key(candidate.predicate)) || this.foreignPredicates.has(key(candidate.predicate)))break;
+        if(candidate.kind!=="call" || ["member/2","true/0","fail/0","dif/2","in/2","all_different/1","fd_eq/2","fd_neq/2","fd_lt/2","fd_le/2","fd_gt/2","fd_ge/2","fd_add/3","fd_sub/3","fd_mul/3","labeling/1"].includes(key(candidate.predicate)) || this.foreignPredicates.has(key(candidate.predicate)))break;
         if(!this.modeEligible(candidate.predicate,state.substitution))continue;
         const isDelta=Boolean(relationOverrides?.has(candidate));
         const estimate=this.estimateCall(candidate.predicate,state.substitution,relationOverrides?.get(candidate));
@@ -831,19 +866,19 @@ export class FixpointEngine {
     const rest=useMask?goals:[...goals.slice(0,goalIndex),...goals.slice(goalIndex+1)];
     const continueWith=(next:ProofState)=>useMask?this.solveProofGoals(goals,next,depth,relationOverrides,nextMask,ruleIndex):this.solveProofGoals(rest,next,depth,relationOverrides,undefined,ruleIndex);
     if(goal.kind==="unify"){
-      const next=unify(goal.left,goal.right,state.substitution),constraints=next&&propagateDisequalityConstraints(state.constraints??[],next);
-      if(next&&constraints)yield* continueWith({...state,substitution:next,constraints});return;
+      const next=unify(goal.left,goal.right,state.substitution),constraints=next&&propagateDisequalityConstraints(state.constraints??[],next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
+      if(next&&constraints&&fd)yield* continueWith({...state,substitution:next,constraints,fd});return;
     }
     if(goal.kind==="is"){
       const value=evaluateArithmetic(goal.expression,state.substitution,this.foreignFunctions);
-      const next=unify(goal.target,{kind:"number",value},state.substitution),constraints=next&&propagateDisequalityConstraints(state.constraints??[],next);
-      if(next&&constraints)yield* continueWith({...state,substitution:next,constraints});return;
+      const next=unify(goal.target,{kind:"number",value},state.substitution),constraints=next&&propagateDisequalityConstraints(state.constraints??[],next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
+      if(next&&constraints&&fd)yield* continueWith({...state,substitution:next,constraints,fd});return;
     }
     if(goal.kind==="compare"){
       const a=reify(goal.left,state.substitution),b=reify(goal.right,state.substitution);
       if(goal.operator==="="){
-        const next=unify(a,b,state.substitution),constraints=next&&propagateDisequalityConstraints(state.constraints??[],next);
-        if(next&&constraints)yield* continueWith({...state,substitution:next,constraints});return;
+        const next=unify(a,b,state.substitution),constraints=next&&propagateDisequalityConstraints(state.constraints??[],next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
+        if(next&&constraints&&fd)yield* continueWith({...state,substitution:next,constraints,fd});return;
       }
       if(goal.operator==="\\="){if(!unify(a,b,state.substitution))yield* continueWith(state);return;}
       if(!isGround(a,state.substitution)||!isGround(b,state.substitution))throw new Error("Comparison operands must be ground");
@@ -858,7 +893,7 @@ export class FixpointEngine {
         const token="absence:"+groundedGoalIdentity(goal.goal,state.substitution),rules=this.negationRuleDependencies.get(token)??new Set<number>();
         rules.add(ruleIndex);this.negationRuleDependencies.set(token,rules);
       }
-      const found=this.solveProofGoals([goal.goal],{substitution:new Map(state.substitution),provenance:new Set(),constraints:state.constraints??[]},depth+1)[Symbol.iterator]().next();
+      const found=this.solveProofGoals([goal.goal],{substitution:new Map(state.substitution),provenance:new Set(),constraints:state.constraints??[],fd:state.fd??emptyFDState},depth+1)[Symbol.iterator]().next();
       if(found.done){
         if(!this.trackProvenance)yield* continueWith(state);
         else {
@@ -874,24 +909,72 @@ export class FixpointEngine {
       if(constraints)yield* continueWith({...state,constraints});
       return;
     }
+    if(k==="labeling/1"){
+      const list=predicate.args[0]!;if(list.kind!=="list"||list.tail)throw new Error("labeling/1 expects a proper list of finite-domain variables");
+      const label=function*(index:number,s:Substitution,fdState:FiniteDomainState):Iterable<{substitution:Substitution;fd:FiniteDomainState}> {
+        if(index>=list.items.length){yield {substitution:s,fd:fdState};return;}
+        const value=reify(list.items[index]!,s);
+        if(value.kind==="number"){yield* label(index+1,s,fdState);return;}
+        if(value.kind!=="variable")throw new Error("labeling/1 accepts only integer variables");
+        const domain=fdState.domains.get(value.name);if(!domain)throw new Error("labeling/1 variable has no finite domain: "+value.name);
+        for(const n of domain){const next=unify(value,{kind:"number",value:n},s),pending=next&&propagateDisequalityConstraints(state.constraints??[],next),nextFD=next&&pending&&propagateFDConstraints(fdState,next);if(next&&pending&&nextFD)yield* label(index+1,next,nextFD);}
+      };
+      for(const result of label(0,state.substitution,state.fd??emptyFDState))yield* continueWith({...state,substitution:result.substitution,fd:result.fd});
+      return;
+    }
+    if(["in/2","all_different/1","fd_eq/2","fd_neq/2","fd_lt/2","fd_le/2","fd_gt/2","fd_ge/2","fd_add/3","fd_sub/3","fd_mul/3","labeling/1"].includes(k)){
+      const fd=postFDConstraint(predicate.name,predicate.args,state.substitution,state.fd??emptyFDState);
+      if(fd)yield* continueWith({...state,fd});
+      return;
+    }
     if(k==="true/0"){yield* continueWith(state);return;}
     if(k==="fail/0")return;
     const foreignPredicate=this.foreignPredicates.get(k);
     if(foreignPredicate){
       const resolvedArgs=predicate.args.map((arg)=>reify(arg,state.substitution));
-      const modes=this.foreignPredicateModes.get(k)??[];
+      const modes=this.foreignPredicateModes.get(k)??this.pureForeignPredicateModes.get(k)??[];
       for(let index=0;index<modes.length;index++)if((modes[index]==="in"||modes[index]==="inout")&&!isGround(resolvedArgs[index]!,emptySubstitution))throw new Error("Foreign predicate "+k+" requires argument "+(index+1)+" to be ground ("+modes[index]+")");
-      for(const row of foreignPredicate(resolvedArgs)){
+      // Only predicates explicitly declared pure are memoized. Cache keys contain
+      // every input/inout argument; output arguments are deliberately excluded.
+      // An "any" argument is cacheable only when it is already ground.
+      const declaredPure=this.pureForeignPredicateModes.has(k);
+      let memoKey:string|undefined;
+      let memoArgs:readonly Term[]|undefined;
+      if(declaredPure&&modes.length===predicate.args.length&&resolvedArgs.every((arg,index)=>{
+        const mode=modes[index]!;
+        return mode==="out"||isGround(arg,emptySubstitution);
+      })){
+        // Tabulate the complete relation for a given input tuple. Output slots
+        // are made fresh variables even when the caller supplied a bound value;
+        // the original call is then applied as a normal unification filter.
+        memoArgs=resolvedArgs.map((arg,index)=>modes[index]==="out"
+          ? {kind:"variable" as const,name:"__memo_"+index}
+          : arg);
+        memoKey=k+"|"+JSON.stringify(resolvedArgs.map((arg,index)=>modes[index]==="out"?null:termKey(arg)));
+      }
+      let rows=memoKey?this.foreignPredicateMemo.get(memoKey):undefined;
+      if(rows)this.stats.memoizationHits++;
+      else {
+        if(memoKey)this.stats.memoizationMisses++;
+        rows=Array.from(foreignPredicate(memoArgs??resolvedArgs));
+        // Bound both cache cardinality and per-entry fan-out. Large enumerations
+        // are returned normally but are not retained.
+        if(memoKey&&rows.length<=256){
+          if(this.foreignPredicateMemo.size>=10000)this.foreignPredicateMemo.delete(this.foreignPredicateMemo.keys().next().value!);
+          this.foreignPredicateMemo.set(memoKey,rows);this.stats.memoizedPredicateRows+=rows.length;
+        }
+      }
+      for(const row of rows){
         if(row.length!==predicate.args.length)throw new Error("Foreign predicate "+k+" returned an incorrect tuple arity");
         validatePredicateArguments(this.predicateTypes,k,row);
         let next:Substitution|null=new Map(state.substitution);
         for(let index=0;index<predicate.args.length&&next;index++)next=unify(predicate.args[index]!,row[index]!,next);
-        const constraints=next&&propagateDisequalityConstraints(state.constraints??[],next);
-        if(next&&constraints){
-          if(!this.trackProvenance)yield* continueWith({...state,substitution:next,constraints});
+        const constraints=next&&propagateDisequalityConstraints(state.constraints??[],next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
+        if(next&&constraints&&fd){
+          if(!this.trackProvenance)yield* continueWith({...state,substitution:next,constraints,fd});
           else {
             const source="ffi:"+k+":"+tupleIdentity(row);
-            yield* continueWith({...state,substitution:next,constraints,provenance:mergeProvenance(state.provenance,new Set([source]))});
+            yield* continueWith({...state,substitution:next,constraints,fd,provenance:mergeProvenance(state.provenance,new Set([source]))});
           }
         }
       }
@@ -901,19 +984,19 @@ export class FixpointEngine {
     if(k==="member/2"){
       const list=projectedArgs[1]!;if(list.kind!=="list")throw new Error("member/2 expects a list");
       for(const item of list.items){
-        const next=unify(projectedArgs[0]!,item,state.substitution),constraints=next&&propagateDisequalityConstraints(state.constraints??[],next);
-        if(next&&constraints)yield* continueWith({...state,substitution:next,constraints});
+        const next=unify(projectedArgs[0]!,item,state.substitution),constraints=next&&propagateDisequalityConstraints(state.constraints??[],next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
+        if(next&&constraints&&fd)yield* continueWith({...state,substitution:next,constraints,fd});
       }return;
     }
     for(const tuple of this.candidateTuples(k,projectedArgs,state.substitution,relationOverrides?.get(goal))){
       let next:Substitution|null=new Map(state.substitution);
       for(let i=0;i<projectedArgs.length&&next;i++)next=unify(projectedArgs[i]!,tuple[i]!,next);
-      const constraints=next&&propagateDisequalityConstraints(state.constraints??[],next);
-      if(!next||!constraints)continue;
-      if(!this.trackProvenance){yield* continueWith({...state,substitution:next,constraints});continue;}
+      const constraints=next&&propagateDisequalityConstraints(state.constraints??[],next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
+      if(!next||!constraints||!fd)continue;
+      if(!this.trackProvenance){yield* continueWith({...state,substitution:next,constraints,fd});continue;}
       const tupleId=tupleIdentity(tuple),supports=this.proofs.get(k)?.get(tupleId);
       for(const support of supports?.values()??[[]]){
-        yield* continueWith({...state,substitution:next,constraints,provenance:mergeProvenance(state.provenance,new Set(support))});
+        yield* continueWith({...state,substitution:next,constraints,fd,provenance:mergeProvenance(state.provenance,new Set(support))});
       }
     }
   }

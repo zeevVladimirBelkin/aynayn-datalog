@@ -23,6 +23,10 @@
 % point, article and morphology facts from the existing MSA analysis.
 % Static lexical inventories are maintained in facts/*.json. See facts/README.md for provenance.
 
+% Word length is supplied as a numeric fact; the finite-domain arithmetic
+% constraint replaces a host-computed boolean and keeps the threshold in rules.
+min_three_letters :- word_length(Length), fd_ge(Length, 3).
+
 :- foreign_module(morphology).
 :- foreign_predicate(morphology, ref_field, [ref(any), atom, term],
     [pure, nondeterministic, mode([in, out, out]), export(referenceField)]).

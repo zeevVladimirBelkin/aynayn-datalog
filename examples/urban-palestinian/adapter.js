@@ -119,7 +119,8 @@ export function deriveUrbanPalestinianActionsNative({
   fallbackStem, fallbackArticleCandidate = false, analysis, article,
   word, readings, jimAsZh = false, constructState,
   taMarbutaSystem = "alternating", markConfidenceThreshold = 0.86,
-  foreignPredicates, foreignPredicateModes, provenance = "full", onStats
+  foreignPredicates, foreignPredicateModes, provenance = "full",
+  memoizePurePredicates = true, onStats
 }) {
   const facts = [];
   const add = (predicate, ...args) => facts.push({
@@ -146,7 +147,7 @@ export function deriveUrbanPalestinianActionsNative({
     if (fallbackStem.endsWith("ه")) add("fallback_stem_without_suffix", fallbackStem.slice(0, -1));
   }
   if (fallbackArticleCandidate) add("candidate_article");
-  if (indices.length >= 3) add("min_three_letters");
+  add("word_length", indices.length);
   if (!candidates.length) add("no_analyses");
 
   const wordRef = externalRef("token", { kind: "word", text: word }, "word:" + word);
@@ -224,11 +225,10 @@ export function deriveUrbanPalestinianActionsNative({
     }
   }
   if (fallbackArticleCandidate) add("article_assimilation_allowed");
-  onStats?.({ factCount: facts.length, tokenCount: tokenRefs.length, analysisCount: candidates.length });
-
-  const engine = new FixpointEngine(program, { foreignPredicates, foreignPredicateModes, provenance, maxProofsPerFact: 4096 });
+  const engine = new FixpointEngine(program, { foreignPredicates, foreignPredicateModes, provenance, memoizePurePredicates, maxProofsPerFact: 4096 });
   engine.applyChanges({ insert: facts });
   const relations = engine.evaluate();
+  onStats?.({ factCount: facts.length, tokenCount: tokenRefs.length, analysisCount: candidates.length, ...engine.lastEvaluationStats });
   const rows = (name, arity) => relations.get(name + "/" + arity) ?? [];
   const index = term => getExternalValue(term, "token").sourceIndex;
   const text = term => String(term.value);

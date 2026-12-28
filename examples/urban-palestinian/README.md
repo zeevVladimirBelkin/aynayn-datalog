@@ -151,7 +151,7 @@ the corrected fixtures.
 
 ## Language extension experiment (2026-12-28)
 
-The example now exercises all five language additions:
+The example now exercises the structural, access-mode, indexing, sequence and constraint language extensions:
 
 - `record/2` expresses nested MorphAnalysis projections. A shared
   `analysis_envelope/3` relation materializes the outer projection once, so
@@ -169,13 +169,15 @@ The example now exercises all five language additions:
   two excluded qualities are distinct. The constraint is delayed safely when
   called before its variables are ground and is propagated through later
   token/morphology bindings.
+- `fd_ge/2` derives the minimum-word-length condition from a numeric
+  `word_length/1` fact, replacing a host-computed boolean.
 
 The composite-index microbenchmark uses a 40 x 40 relation (1,600 tuples) and
 one two-column lookup. Candidate tuple visits fall from 41 with only automatic
 single-column indexes to 2 with the declared composite index (the requested
 row plus the request row).
 
-The full Datalog suite passes **109/109 tests**. The source adapter and both
+At that earlier stage, the full Datalog suite passed **109/109 tests**. The source adapter and both
 packaged extension builds pass, and all **187 parity comparisons** against the
 production adapter have identical actions and action order.
 
@@ -230,7 +232,7 @@ accidental string/atom mismatch. `mater_vowel/2` is intentionally distinct
 from `carrier_vowel/3`: alif maq??ra participates in final shortening but is
 not newly admitted as a confirmed long-vowel carrier.
 
-Validation after compaction and constructive constraints: **110/110 Datalog tests passed**, and the source,
+Validation after compaction and constructive constraints: **111/111 Datalog tests passed**, and the source,
 Chrome and Firefox regression runs reported **187 action comparisons, zero
 action differences and zero order differences** against the production
 adapter. The six-word native adapter parity test also passes in both full and
@@ -241,3 +243,105 @@ medians for 63 calls were 594 ms (production), 632 ms (native full provenance)
 and 480 ms (native tuple-only). This is an adapter-level measurement, not a
 claim of end-to-end transliteration speedup; the main objective of this pass
 was source compactness without changing linguistic behavior.
+
+
+## Finite-domain constraints (2026-12-28)
+
+The runtime now provides a bounded CLP(FD)-style constraint layer in both the
+reference interpreter and fixpoint engine:
+
+- `in/2` restricts safe-integer variables to finite domains.
+- `fd_eq/2`, `fd_neq/2`, `fd_lt/2`, `fd_le/2`, `fd_gt/2`, and `fd_ge/2`
+  propagate binary arithmetic relations.
+- `fd_add/3`, `fd_sub/3`, and `fd_mul/3` propagate arithmetic support across
+  three finite domains.
+- `all_different/1` performs pairwise disequality, singleton propagation and
+  Hall-set filtering (up to 12 variables).
+- `labeling/1` enumerates remaining assignments explicitly; propagation runs
+  after every binding until a fixpoint is reached.
+
+The Urban Palestinian adapter now supplies `word_length(N)` instead of
+precomputing a `min_three_letters` boolean. The rule module derives that
+condition with `fd_ge(N, 3)`. This removes a host-side linguistic predicate and
+keeps the numeric threshold in the declarative rule layer. The current
+MorphAnalysis and token-position interface otherwise uses opaque references,
+strings and relational adjacency; forcing `in/2` or `all_different/1` onto those
+values would be artificial. They are ready for the next morphology integration,
+when analyses expose genuine finite-valued numeric feature variables (for
+example, a bounded case/person/number code or integer segmentation choices).
+
+The finite-domain layer is intentionally a bounded CLP(FD) subset, not a
+complete Prolog constraint solver. It uses explicit finite integer domains,
+arc-consistency support filtering for the supported relations, Hall filtering
+for small all-different scopes, and explicit labeling rather than implicit
+search. This separation keeps rule propagation deterministic and makes the
+branching point visible in the program.
+
+
+Two post-constraint integration benchmark runs (63 calls, five rotating
+rounds) produced these medians:
+
+| Run | Production | Native full provenance | Native tuple-only |
+|---|---:|---:|---:|
+| First | 756.4 ms | 862.1 ms | 658.9 ms |
+| Repeat | 865.6 ms | 832.6 ms | 858.9 ms |
+
+The second run had native full provenance 3.8% faster than production and
+tuple-only 0.8% faster. The first run had full provenance 14.0% slower and
+tuple-only 12.9% faster. The wide variation shows that local machine load
+materially affects this adapter benchmark; it does not establish a stable
+speedup. Constraint propagation has a fast path for an empty store, and fully
+ground arithmetic constraints are checked once rather than retained. The
+current urban rules use only `fd_ge/2`; finite domains and global
+`all_different/1` are not forced into the current linguistic model because its
+candidate analyses are opaque typed references, not integer decision
+variables.
+
+
+## Pure predicate memoization
+
+The Urban Palestinian rules declare `ref_field/3` and `ref_fields/3` as pure.
+The native FixpointEngine automatically memoizes deterministic pure foreign
+predicates. `ref_fields/3` is therefore tabled by its reference and requested
+field-name list. `ref_field/3` is pure but nondeterministic and remains uncached
+by default: profiling showed that materializing every field/value pair for a
+reference costs more than selective property reads. A finite pure
+nondeterministic predicate can opt in explicitly with the `table` declaration
+option. For tabled predicates, output positions are made fresh variables on a
+cache miss, so the complete answer relation is stored by ground input tuple;
+bound caller outputs are then applied through ordinary unification.
+
+The cache is bounded (10,000 entries, at most 256 rows per entry) and is
+invalidated on actual base-fact updates. It does not cache non-pure predicates
+or unbounded enumerators without an explicit `table` opt-in.
+The engine already tables ordinary Datalog predicates through bottom-up
+semi-naive fixpoint evaluation; this optimization targets repeated host-object
+projection calls that were previously re-executed during rule joins.
+
+The adapter's optional `onStats` callback now includes the engine evaluation
+statistics, including memoization hits, misses and cached rows. The benchmark
+reports these counters alongside elapsed time so the effect can be checked on
+the actual Urban Palestinian workload.
+
+
+### Memoization benchmark (ZEEV-P1, Node v26.14.0)
+
+A nine-round comparison used the same 63-call sample and alternated four
+runners: production, native full provenance with memoization, native full
+provenance without memoization, and native tuple-only. Median elapsed times:
+
+| Runner | Median |
+|---|---:|
+| Production | 679.4 ms |
+| Native full provenance, memoized | 771.8 ms |
+| Native full provenance, uncached | 874.9 ms |
+| Native tuple-only | 677.9 ms |
+
+Memoization reduced the native full-provenance median by **11.8%** versus its
+uncached control. The memoized native full-provenance path remained 13.6% slower
+than production; tuple-only was approximately level with production. Across
+the memoized native runs, the engine recorded 640 cache hits, 4,500 misses and
+4,500 stored answer rows. This supports keeping deterministic-pure memoization
+enabled, while showing that provenance bookkeeping remains a separate
+performance bottleneck. The benchmark is local and should be repeated on a
+representative browser workload before making broader throughput claims.

@@ -36,11 +36,15 @@ const foreignPredicateModes = new Map([['ref_field/3',['in','out','out']],['ref_
 const production = await import(pathToFileURL(path.join(ext,'src/lex/palestinian/urban-palestinian-datalog.js')));
 const confidence = await import(pathToFileURL(path.join(ext,'src/lex/tashkeel/confidence.js')));
 const old = production.deriveUrbanPalestinianActions;
-const runNative = (s, provenance) => deriveUrbanPalestinianActionsNative({
-  ...s, program, foreignPredicates, foreignPredicateModes, provenance,
-  markConfidenceThreshold: confidence.markConfidenceThreshold
+let collectMemoStats=false;
+const memoStats={hits:0,misses:0,rows:0};
+const runNative = (s, provenance, memoizePurePredicates = true) => deriveUrbanPalestinianActionsNative({
+  ...s, program, foreignPredicates, foreignPredicateModes, provenance, memoizePurePredicates,
+  markConfidenceThreshold: confidence.markConfidenceThreshold,
+  onStats: stats => { if(collectMemoStats){memoStats.hits+=stats.memoizationHits;memoStats.misses+=stats.memoizationMisses;memoStats.rows+=stats.memoizedPredicateRows;} }
 });
 const native = s => runNative(s, 'full');
+const nativeUncached = s => runNative(s, 'full', false);
 const tuples = s => runNative(s, 'none');
 const req = createRequire(path.join(ext,'test/urban-palestinian-reading.cjs'));
 const loader = req('./module-loader.cjs');
@@ -75,17 +79,19 @@ console.log('Comparisons',count,'action differences',differences,'order differen
 const work=inputs.filter((_,i)=>i%3===0);
 const round=(fn)=>{const t=performance.now();for(const s of work)fn(s);return performance.now()-t};
 const stats=()=>{
-  const runners=[['production',old],['native_full',native],['native_none',tuples]];
+  const runners=[['production',old],['native_full',native],['native_full_uncached',nativeUncached],['native_none',tuples]];
   const times=Object.fromEntries(runners.map(([name])=>[name,[]]));
+  collectMemoStats=true;
   for(const [,fn] of runners)round(fn);
-  for(let i=0;i<5;i++){
+  for(let i=0;i<9;i++){
     for(let j=0;j<runners.length;j++){
       const [name,fn]=runners[(i+j)%runners.length];
       times[name].push(round(fn));
     }
   }
-  const median=values=>[...values].sort((a,b)=>a-b)[2];
-  console.log(JSON.stringify({inputs:work.length,rounds:times,medians:Object.fromEntries(Object.entries(times).map(([name,values])=>[name,median(values)]))}));
+  const median=values=>[...values].sort((a,b)=>a-b)[Math.floor(values.length/2)];
+  collectMemoStats=false;
+  console.log(JSON.stringify({inputs:work.length,rounds:times,medians:Object.fromEntries(Object.entries(times).map(([name,values])=>[name,median(values)])),purePredicateMemoization:memoStats}));
 };
 if(process.env.PROFILE_NATIVE==='1'){
  const {Session}=await import('node:inspector');const session=new Session();session.connect();

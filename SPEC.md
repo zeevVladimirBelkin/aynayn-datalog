@@ -63,7 +63,7 @@ The compiler supports four source-level constructs that lower to ordinary Datalo
 **Sequence patterns.** `sequence(Start, [Item1, Item2, ...])` is a compile-time macro for character/token relations: it expands to `token(Position, Item)` and `next(Position, NextPosition)` goals for each adjacent item. The first argument is the starting position; each list item is matched against the corresponding token value. `_` is treated as an independent wildcard at each position. At least one item is required. The expansion happens before safety analysis, stratification, and code generation, so the runtime executes ordinary indexed relation joins.
 
 
-**Constructive disequality constraints.** `dif(Left, Right)` posts a structural disequality constraint. If the terms are already identical under the current substitution, the branch fails. If they cannot unify, the constraint is already satisfied. If they could still become equal, the pair is retained and rechecked after every subsequent binding; a binding that makes the terms identical rejects that branch, while a binding that makes them non-unifiable discharges the constraint. This works recursively for atoms, strings, numbers, compounds, lists and opaque references. Unlike `\=`, `dif/2` is safe to call before its arguments are ground. It is a built-in constraint, not a relation or dependency edge, and forms a join-planner barrier: preceding positive goals may bind its variables, but calls are not reordered across it. Both the reference interpreter and fixpoint engine implement the same semantics. Query results expose any still-residual pairs in the optional `constraints` field. This is constructive structural disequality, not a complete CLP(FD) system: finite numeric domains, arithmetic propagation and general constraint solving are not yet implemented.
+**Constructive disequality constraints.** `dif(Left, Right)` posts a structural disequality constraint. If the terms are already identical under the current substitution, the branch fails. If they cannot unify, the constraint is already satisfied. If they could still become equal, the pair is retained and rechecked after every subsequent binding; a binding that makes the terms identical rejects that branch, while a binding that makes them non-unifiable discharges the constraint. This works recursively for atoms, strings, numbers, compounds, lists and opaque references. Unlike `\=`, `dif/2` is safe to call before its arguments are ground. It is a built-in constraint, not a relation or dependency edge, and forms a join-planner barrier: preceding positive goals may bind its variables, but calls are not reordered across it. Both the reference interpreter and fixpoint engine implement the same semantics. Query results expose any still-residual pairs in the optional `constraints` field. **Finite-domain and arithmetic constraints.** `in(Variable, [Integer, ...])` restricts an integer variable to a finite, non-empty set of safe integers (maximum 4096 values per declared domain). The arithmetic relations `fd_eq/2`, `fd_neq/2`, `fd_lt/2`, `fd_le/2`, `fd_gt/2`, and `fd_ge/2` post binary constraints. `fd_add/3`, `fd_sub/3`, and `fd_mul/3` post the relations `A+B=C`, `A-B=C`, and `A*B=C`. These relations propagate supported values between finite domains and also check fully ground numeric operands. `all_different([X, ...])` posts pairwise disequalities and applies singleton and Hall-set filtering; Hall subsets are exhaustively checked for scopes of up to 12 variables. `labeling([X, ...])` explicitly enumerates the remaining finite-domain assignments, propagating after each binding. It fails if a listed variable has no finite domain. Constraint propagation iterates until no domain changes or the branch fails. Both interpreters implement the same semantics, and residual domains are returned in the optional `finiteDomains` query-result field. These facilities provide a deliberately bounded CLP(FD)-style subset: there are no unbounded integer domains, reified constraints, arbitrary nonlinear expressions, global optimization/search heuristics, or a general-purpose solver. `dif/2` remains the structural disequality constraint for non-numeric terms.
 
 ## 4. Foreign-function interface
 
@@ -309,3 +309,37 @@ Tests currently cover parsing, safety and type errors, nested list types, scoped
 6. Async and nondeterministic foreign functions/predicates.
 7. Incremental index maintenance and join-planner cost models.
 8. Source maps and stable proof-trace formats.
+
+
+## Pure foreign-predicate memoization and tabling
+
+`FixpointEngine` materializes every derived Datalog relation to a fixpoint and
+maintains indexed tuple stores. This bottom-up evaluation is already the
+engine's tabling mechanism: recursive and mutually recursive rules reuse
+previously derived tuples rather than recursively recomputing a call tree.
+
+Foreign predicates declared with `pure` are eligible for per-engine tabling
+when deterministic. A pure nondeterministic enumerator additionally requires
+the explicit `table` option, because materializing all of its answers may be
+more expensive than a selective call. The cache key consists of the predicate and its ground input/inout
+arguments. Declared `out` arguments are replaced with fresh variables when the
+foreign relation is first evaluated, so the cache stores the complete finite
+answer relation for that input tuple. The caller's original output arguments
+(including any bound output filters) are then applied by ordinary unification.
+This is important for predicates such as `ref_field/3`, whose output positions
+also support enumeration and bound field lookup. An `any` argument must be
+ground to participate in a cache key. The complete finite result relation is
+cached, including empty results, and reused across branches and queries. Predicates without a
+`pure` declaration are never cached. Cache entries are bounded to 10,000 keys
+and 256 returned rows per entry; larger enumerations are executed normally but
+not retained. An actual base-fact insertion or retraction clears the cache,
+while duplicate/no-op updates do not. The cache is scoped to one engine
+instance, so a new input snapshot gets a new cache.
+
+Purity is a semantic contract: a declared-pure predicate must return the same
+finite relation for the same input arguments during an engine snapshot and
+must not depend on call count, wall-clock time, hidden mutable state, or side
+effects. The runtime does not memoize arbitrary foreign predicates merely
+because they happen to be deterministic in one test. `lastEvaluationStats`
+exposes `memoizationHits`, `memoizationMisses`, and `memoizedPredicateRows` so
+performance can be measured rather than assumed.

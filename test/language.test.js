@@ -128,3 +128,103 @@ test("dif/2 posts constructive disequality constraints and propagates them throu
   assert.equal(residual[0][1].functor, "f");
   assert.equal(reference.query("dif(X, f(a))")[0].constraints.length, 1);
 });
+
+
+test("finite domains, arithmetic relations and all_different propagate in both engines", () => {
+  const source = `
+    solution(X, Y, Z) :-
+      in(X, [1, 2, 3]), in(Y, [1, 2, 3]), in(Z, [1, 2, 3]),
+      all_different([X, Y, Z]),
+      fd_add(X, Y, Z), fd_lt(X, Z), fd_gt(Y, X), labeling([X, Y, Z]).
+  `;
+  const program = parse(source);
+  const reference = new ReferenceInterpreter(program);
+  const fixpoint = new FixpointEngine(program);
+  const normalize = rows => rows.map(row => [row.bindings.X.value, row.bindings.Y.value, row.bindings.Z.value]).sort((a,b)=>a[0]-b[0]);
+  const expected = [[1,2,3]];
+  assert.deepEqual(normalize(reference.query("solution(X,Y,Z)")), expected);
+  assert.deepEqual(normalize(fixpoint.query("solution(X,Y,Z)")), expected);
+  assert.equal(fixpoint.query("in(X, [1, 2]), in(Y, [1, 2]), all_different([X,Y]), fd_eq(X,Y)").length, 0);
+  assert.equal(reference.query("in(X, [1]), in(Y, [1]), all_different([X,Y])").length, 0);
+  assert.deepEqual(fixpoint.query("in(X, [1,2,3]), fd_lt(X, 3)")[0].finiteDomains.X, [1,2]);
+  assert.deepEqual(reference.query("in(X, [1,2,3]), fd_lt(X, 3)")[0].finiteDomains.X, [1,2]);
+  const hall = "in(X,[1,2]), in(Y,[1,2]), in(Z,[1,2,3]), all_different([X,Y,Z])";
+  assert.deepEqual(fixpoint.query(hall)[0].finiteDomains.Z, [3]);
+  assert.deepEqual(reference.query(hall)[0].finiteDomains.Z, [3]);
+  assert.equal(fixpoint.query("in(X, []), labeling([X])").length, 0);
+  assert.throws(() => fixpoint.query("labeling([X])"), /no finite domain/);
+  for(const engine of [reference,fixpoint]){
+    assert.equal(engine.query("in(X,[1,2]), fd_neq(X,X)").length, 0);
+    const repeated = engine.query("in(X,[1,2]), in(Z,[2,3,4]), fd_add(X,X,Z), labeling([X,Z])");
+    assert.deepEqual(repeated.map(r=>[r.bindings.X.value,r.bindings.Z.value]),[[1,2],[2,4]]);
+  }
+  const arithmetic = `
+    product(A,B,C) :- in(A,[1,2]), in(B,[2,3]), in(C,[2,4,6]),
+      fd_mul(A,B,C), labeling([A,B,C]).
+    difference(A,B,C) :- in(A,[3,4]), in(B,[1,2]), in(C,[1,2,3]),
+      fd_sub(A,B,C), labeling([A,B,C]).
+  `;
+  const arithmeticProgram=parse(arithmetic);
+  for(const engine of [new ReferenceInterpreter(arithmeticProgram),new FixpointEngine(arithmeticProgram)]) {
+    assert.deepEqual(engine.query("product(A,B,C)").map(r=>[r.bindings.A.value,r.bindings.B.value,r.bindings.C.value]),[[1,2,2],[2,2,4],[2,3,6]]);
+    assert.deepEqual(engine.query("difference(A,B,C)").map(r=>[r.bindings.A.value,r.bindings.B.value,r.bindings.C.value]),[[3,1,2],[3,2,1],[4,1,3],[4,2,2]]);
+  }
+});
+
+
+test("memoizes pure deterministic foreign predicates by their ground input arguments", () => {
+  const source = `
+    :- foreign_module(test_module).
+    :- foreign_predicate(test_module, enumerate, [atom, atom, atom],
+      [pure, mode([in, out, out])]).
+  `;
+  let calls=0;
+  const enumerate=args=>{
+    calls++;
+    return [[args[0], {kind:"atom",value:"left"}, {kind:"atom",value:"one"}]];
+  };
+  const engine=new FixpointEngine(parse(source),{foreignPredicates:new Map([["enumerate/3",enumerate]])});
+  const results=engine.query("enumerate(key, Y, Z), enumerate(key, Y2, Z2)");
+  assert.equal(results.length,1);
+  assert.equal(calls,1,"the second invocation should reuse the cached result");
+  assert.equal(engine.lastEvaluationStats.memoizationMisses,1);
+  assert.equal(engine.lastEvaluationStats.memoizationHits,1);
+  assert.equal(engine.lastEvaluationStats.memoizedPredicateRows,1);
+  engine.applyChanges({insert:[{predicate:"marker",args:[{kind:"atom",value:"updated"}]}]});
+  engine.query("enumerate(key, Y, Z)");
+  assert.equal(calls,2,"an explicit fact update invalidates the per-engine cache");
+  const bound=new FixpointEngine(parse(source),{foreignPredicates:new Map([["enumerate/3",enumerate]])});
+  assert.equal(bound.query("enumerate(key, left, one), enumerate(key, left, one)").length,1);
+  assert.equal(calls,3,"bound output filters should reuse the table for the same input");
+  const uncached=new FixpointEngine(parse(source),{foreignPredicates:new Map([["enumerate/3",enumerate]]),memoizePurePredicates:false});
+  uncached.query("enumerate(key, Y, Z), enumerate(key, Y2, Z2)");
+  assert.equal(calls,5,"the opt-out should execute each foreign call");
+});
+
+test("does not automatically memoize pure nondeterministic foreign enumerators", () => {
+  const source = `
+    :- foreign_module(test_module).
+    :- foreign_predicate(test_module, enumerate, [atom, atom],
+      [pure, nondeterministic, mode([in, out])]).
+  `;
+  let calls=0;
+  const enumerate=args=>{calls++;return [[args[0],{kind:"atom",value:"a"}],[args[0],{kind:"atom",value:"b"}]];};
+  const engine=new FixpointEngine(parse(source),{foreignPredicates:new Map([["enumerate/2",enumerate]])});
+  assert.equal(engine.query("enumerate(key, A), enumerate(key, B)").length,4);
+  assert.equal(calls,3);
+  assert.equal(engine.lastEvaluationStats.memoizationHits,0);
+});
+
+test("allows explicit tabling of finite pure nondeterministic foreign predicates", () => {
+  const source = `
+    :- foreign_module(test_module).
+    :- foreign_predicate(test_module, enumerate, [atom, atom],
+      [pure, table, nondeterministic, mode([in, out])]).
+  `;
+  let calls=0;
+  const enumerate=args=>{calls++;return [[args[0],{kind:"atom",value:"a"}],[args[0],{kind:"atom",value:"b"}]];};
+  const engine=new FixpointEngine(parse(source),{foreignPredicates:new Map([["enumerate/2",enumerate]])});
+  assert.equal(engine.query("enumerate(key, A), enumerate(key, B)").length,4);
+  assert.equal(calls,1);
+  assert.equal(engine.lastEvaluationStats.memoizationHits,2);
+});

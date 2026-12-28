@@ -45,6 +45,8 @@ See [SPEC.md](SPEC.md) for the evolving language and runtime specification.
 - Local `predicate_mode/2` declarations provide static input/output safety and mode-aware join scheduling.
 - Composite `index/3` declarations and checked `functional_dependency/4` constraints improve multi-column joins and make relation invariants explicit.
 - Constructive `dif/2` disequality constraints propagate through later bindings in both interpreters and are exposed as residual query constraints.
+- A bounded CLP(FD)-style layer provides `in/2`, arithmetic relations (`fd_eq/2`, comparisons, `fd_add/3`, `fd_sub/3`, `fd_mul/3`), `all_different/1` with Hall-set filtering, fixpoint propagation and explicit `labeling/1` enumeration. Residual domains are returned by queries.
+- Derived Datalog relations are tabled by bottom-up fixpoint materialization. Foreign predicates explicitly declared `pure` are memoized per engine using their ground input arguments, with bounded storage and invalidation on fact updates; hit/miss/row counters are exposed in evaluation stats.
 - `sequence/2` compiles character sequences into indexed `token/2` and `next/2` joins.
 
 ## License
