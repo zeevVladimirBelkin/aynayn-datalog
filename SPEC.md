@@ -387,3 +387,30 @@ functional-dependency keys. Base-fact IDs are passed through rebuild and
 insertion paths instead of being serialized again. Absence invalidation uses
 the already-computed term keys. Retraction and functional-dependency index
 rebuilds use the same projection strategy.
+
+## Snapshot indexes and join execution
+
+In semi-naive evaluation the old and delta relation slices are immutable for
+the duration of their round. The runtime lazily builds per-position hash
+indexes for these snapshots (currently for slices of at least eight tuples).
+Their buckets preserve snapshot iteration order. With several grounded
+arguments, the smallest bucket is filtered against the remaining constraints.
+Single-column lookups can use the bucket size directly for exact selectivity.
+Tuple term identities are computed on demand and reused via weak keys.
+The live accumulated relation is not treated as a snapshot: it may gain or
+lose rows while a round is executing. Live overrides retain their scan
+semantics; ordinary relation lookups use maintained position/composite indexes.
+
+Normal relation lookups share the same smallest-index selection logic for
+cardinality estimation and candidate retrieval. Within a positive join
+segment, the planner estimates the first eligible goal only if a second
+eligible goal competes with it. Predicate modes, foreign-call and constraint
+barriers, snapshot identity, and delta tie-breaking remain unchanged.
+Tuple unification now copies the branch substitution once per candidate
+instead of once per argument; nested terms and repeated variables are
+processed in the same order as the individual unifications.
+
+Snapshot indexes are weakly keyed and scoped to each engine. They require
+additional transient memory; the small-slice threshold is a runtime
+heuristic, not a language feature. Candidate-fact statistics count candidate
+rows visited or selected for iteration, not planner estimates or index construction.

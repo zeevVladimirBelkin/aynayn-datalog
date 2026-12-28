@@ -100,9 +100,22 @@ results to the source resolver. It also runs the unmodified packaged regression
 tests. Set `NATIVE_REGRESSION=full` to use full-provenance output instead.
 Every third captured source call (63 inputs) is timed separately from parsing,
 compilation and comparison. Both adapters run in the same Node process, with
-program loading outside the timer, a warm-up for each implementation and five
-rotating measurement rounds. Set `PROFILE_NATIVE=1` for a CPU sample profile
-of the full-provenance native adapter. No extension files are changed.
+program loading outside the timer, a warm-up for each implementation and nine
+rotating measurement rounds. Set `PROFILE_NATIVE=1` for an aggregated CPU
+sample profile of the native adapter; set `PROFILE_NATIVE_MODE=none` to
+profile tuple-only execution. No extension files are changed.
+
+For a controlled before/after comparison, compile each earlier checkout
+separately and set `BENCHMARK_BASELINES` to a JSON object mapping variant
+names to their checkout paths, for example in PowerShell:
+
+```powershell
+$env:BENCHMARK_BASELINES = '{"before":"C:/temp/datalog-before"}'
+```
+
+The benchmark loads those adapters in the same process, compares all their
+actions and ordering with production, and includes both provenance modes in
+the rotating rounds (or the selected mode in CPU profiles).
 
 Initial profile: most samples occurred in fact insertion, join estimation,
 fixpoint scheduling and term identity construction, not the reference field
@@ -429,3 +442,58 @@ are workload-specific timings, not a general benchmark guarantee. All 187
 production/native comparisons still report zero action differences and zero
 order differences. The benchmark does not exercise the public `query()` API;
 the query-specific saving is covered by the proof-alternative regression test.
+
+## Join-planner and snapshot-index experiment
+
+CPU profiling of commit `ea2ff9d` showed that `matchesConstraints`
+repeatedly serialized relation terms while scanning old/delta slices, and
+`estimateCall` repeated that scan before candidate iteration. The ordinary
+relation path also reified arguments twice while selecting an index.
+
+Stage A adds lazy position indexes on immutable snapshots and weakly cached
+tuple term identities. Slices smaller than eight tuples and live overrides
+retain their scan path. The ordinary join paths share a smallest-index
+selection helper. Stage B skips cardinality estimates for a sole eligible
+goal, uses a common set of built-in join barriers, avoids reifying already
+projected arguments again, and unifies each tuple with one substitution copy.
+
+In a controlled comparison on ZEEV-P1 (Node v26.14.0), separately built
+copies of the original commit and stage A were loaded alongside the final
+engine. Each runner processed the same 63 calls in nine rotating rounds after
+warm-up. Median elapsed milliseconds:
+
+| Runner | Full provenance | Tuple-only |
+|---|---:|---:|
+| Before (ea2ff9d) | 552.2 | 472.5 |
+| Stage A (indexes) | 432.0 | 313.8 |
+| Stage B (all changes) | 374.4 | 280.8 |
+| Production | 660.7 | 660.7 |
+
+Production is a single runner, not two provenance implementations. Total
+native time fell by 32.2% with provenance and 40.6% without it. Stage B
+alone reduced time by another 13.3% and 10.5%, respectively. The final
+uncached full-provenance median was 362.5 ms; pure-predicate memoization did
+not show an elapsed-time advantage in this particular run.
+
+CPU profiles (five identical workload rounds per variant, self samples
+aggregated across stack nodes, not call counts):
+
+| Function | Full before | Full after | Tuple-only before | Tuple-only after |
+|---|---:|---:|---:|---:|
+| matchesConstraints | 247 | 37 | 225 | 27 |
+| estimateCall | 76 | 16 | 59 | 11 |
+| solveProofGoals | 269 | 141 | 209 | 71 |
+| termIdentity | 206 | 82 | 204 | 56 |
+| Total profile samples | 1759 | 1402 | 1413 | 927 |
+
+These three target functions accounted for 34.9% of tuple-only self
+samples before the changes, versus 11.8% after them. Profiling is sampling
+based; the counts are indicative rather than exact timings.
+
+All 187 source calls matched production in both modes for all three native
+variants, including ordering. The unmodified packaged regression tests also
+passed. Added tests check snapshot joins with compound/list keys, insertion
+and deletion, retained proof support, repeated-variable tuple unification,
+branch isolation and the foreign-call barrier in the explained plan.
+The additional snapshot indexes trade transient memory for faster probes;
+memory usage and browser throughput have not yet been measured.

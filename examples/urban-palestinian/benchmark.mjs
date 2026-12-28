@@ -38,14 +38,21 @@ const confidence = await import(pathToFileURL(path.join(ext,'src/lex/tashkeel/co
 const old = production.deriveUrbanPalestinianActions;
 let collectMemoStats=false;
 const memoStats={hits:0,misses:0,rows:0};
-const runNative = (s, provenance, memoizePurePredicates = true) => deriveUrbanPalestinianActionsNative({
+const runNative = (s, provenance, memoizePurePredicates = true, adapter = deriveUrbanPalestinianActionsNative) => adapter({
   ...s, program, foreignPredicates, foreignPredicateModes, provenance, memoizePurePredicates,
   markConfidenceThreshold: confidence.markConfidenceThreshold,
-  onStats: stats => { if(collectMemoStats){memoStats.hits+=stats.memoizationHits;memoStats.misses+=stats.memoizationMisses;memoStats.rows+=stats.memoizedPredicateRows;} }
+  onStats: stats => { if(collectMemoStats&&adapter===deriveUrbanPalestinianActionsNative){memoStats.hits+=stats.memoizationHits;memoStats.misses+=stats.memoizationMisses;memoStats.rows+=stats.memoizedPredicateRows;} }
 });
 const native = s => runNative(s, 'full');
 const nativeUncached = s => runNative(s, 'full', false);
 const tuples = s => runNative(s, 'none');
+// Optional separately built checkouts, compared in the same process.
+// Example: BENCHMARK_BASELINES='{"before":"C:/temp/datalog-before"}'
+const baselineRunners=[];
+for(const [name,checkout] of Object.entries(JSON.parse(process.env.BENCHMARK_BASELINES||'{}'))){
+  const {deriveUrbanPalestinianActionsNative:adapter}=await import(pathToFileURL(path.resolve(checkout,'examples/urban-palestinian/adapter.js')));
+  for(const mode of ['full','none'])baselineRunners.push([name+'_'+mode,s=>runNative(s,mode,true,adapter)]);
+}
 const req = createRequire(path.join(ext,'test/urban-palestinian-reading.cjs'));
 const loader = req('./module-loader.cjs');
 const load = loader.loadModule;
@@ -59,7 +66,7 @@ loader.loadModule = (entry,sandbox={},overrides={})=>{
   const adapter = path.join(ext,prefix,'lex/palestinian/urban-palestinian-datalog.js');
   return load(entry,sandbox,{...overrides,[adapter]:{deriveUrbanPalestinianActions(s){
     const a=old(s), b=native(s), c=tuples(s);count++;
-    for (const [mode, result] of [['full',b],['none',c]]) {
+    for (const [mode, result] of [['full',b],['none',c],...baselineRunners.map(([name,fn])=>[name,fn(s)])]) {
       if(canonical(a)!==canonical(result)){
         if(differences++<10) console.log('DIFF',mode,s.word,JSON.stringify(a),JSON.stringify(result));
       } else if(JSON.stringify(a)!==JSON.stringify(result))orderDifferences++;
@@ -79,7 +86,7 @@ console.log('Comparisons',count,'action differences',differences,'order differen
 const work=inputs.filter((_,i)=>i%3===0);
 const round=(fn)=>{const t=performance.now();for(const s of work)fn(s);return performance.now()-t};
 const stats=()=>{
-  const runners=[['production',old],['native_full',native],['native_full_uncached',nativeUncached],['native_none',tuples]];
+  const runners=[['production',old],['native_full',native],['native_full_uncached',nativeUncached],['native_none',tuples],...baselineRunners];
   const times=Object.fromEntries(runners.map(([name])=>[name,[]]));
   collectMemoStats=true;
   for(const [,fn] of runners)round(fn);
@@ -94,12 +101,25 @@ const stats=()=>{
   console.log(JSON.stringify({inputs:work.length,rounds:times,medians:Object.fromEntries(Object.entries(times).map(([name,values])=>[name,median(values)])),purePredicateMemoization:memoStats}));
 };
 if(process.env.PROFILE_NATIVE==='1'){
- const {Session}=await import('node:inspector');const session=new Session();session.connect();
- const post=(method,args={})=>new Promise((resolve,reject)=>session.post(method,args,(e,v)=>e?reject(e):resolve(v)));
- const profileRunner=process.env.PROFILE_NATIVE_MODE==='none'?tuples:native;
- round(profileRunner);await post('Profiler.enable');await post('Profiler.start');for(let i=0;i<5;i++)round(profileRunner);
- const {profile}=await post('Profiler.stop');session.disconnect();
- const samples=new Map();for(const id of profile.samples)samples.set(id,(samples.get(id)||0)+1);
- console.log(JSON.stringify(profile.nodes.map(n=>({fn:n.callFrame.functionName,file:n.callFrame.url.split('/').at(-1),line:n.callFrame.lineNumber+1,samples:samples.get(n.id)||0})).sort((a,b)=>b.samples-a.samples).slice(0,25)));
+ const {Session}=await import('node:inspector');
+ const mode=process.env.PROFILE_NATIVE_MODE==='none'?'none':'full';
+ const runners=[['native_'+mode,mode==='none'?tuples:native],...baselineRunners.filter(([name])=>name.endsWith('_'+mode))];
+ for(const [variant,profileRunner] of runners){
+   const session=new Session();session.connect();
+   const post=(method,args={})=>new Promise((resolve,reject)=>session.post(method,args,(e,v)=>e?reject(e):resolve(v)));
+   round(profileRunner);await post('Profiler.enable');await post('Profiler.start');for(let i=0;i<5;i++)round(profileRunner);
+   const {profile}=await post('Profiler.stop');session.disconnect();
+   const samples=new Map();for(const id of profile.samples)samples.set(id,(samples.get(id)||0)+1);
+   // Aggregate self samples across duplicated call-stack nodes.
+   const byFunction=new Map();
+   for(const n of profile.nodes){
+     const file=n.callFrame.url.split('/').at(-1),line=n.callFrame.lineNumber+1,fn=n.callFrame.functionName;
+     const id=JSON.stringify([file,line,fn]),entry=byFunction.get(id)||{fn,file,line,samples:0};
+     entry.samples+=samples.get(n.id)||0;byFunction.set(id,entry);
+   }
+   const functions=[...byFunction.values()].sort((a,b)=>b.samples-a.samples);
+   console.log(JSON.stringify({variant,totalSamples:profile.samples.length,hot:functions.slice(0,20),
+     focus:functions.filter(f=>['solveProofGoals','estimateCall','matchesConstraints','snapshotCandidates','unifyPairs','unifyTuple'].includes(f.fn))}));
+ }
 }else stats();
 if(differences || orderDifferences)process.exitCode=1;

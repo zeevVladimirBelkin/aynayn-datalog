@@ -106,3 +106,33 @@ test("fact limit remains correct after initial insertion and retraction", () => 
   assert.deepEqual(values(engine.query("seed(X)"),"X"),["b","c"]);
   assert.throws(()=>engine.applyChanges({insert:[fact("d")]}),/Maximum derived fact count/);
 });
+
+test("indexes immutable delta slices without stale matches after insertions or removals", () => {
+  const size=12;
+  const facts=Array.from({length:size},(_,i)=>Array.from({length:size},(_,j)=>
+    `source(key(${i}), [${j}], ${i*size+j}).`).join("\n")).join("\n");
+  const requests=Array.from({length:size},(_,i)=>`request(key(${i}), [${i}]).`).join("\n");
+  const rules="derived(K,G,V) :- source(K,G,V). matched(V) :- request(K,G), derived(K,G,V).";
+  const n=value=>({kind:"number",value});
+  const row=(i,j,v)=>({predicate:"source",args:[{kind:"compound",functor:"key",args:[n(i)]},{kind:"list",items:[n(j)]},n(v)]});
+  const initial=Array.from({length:size},(_,i)=>i*size+i);
+  for(const provenance of ["full","none"]){
+    const engine=evaluateFixpoint(facts+"\n"+requests+"\n"+rules,{provenance});
+    const read=()=>engine.query("matched(V)").map(r=>r.bindings.V.value).sort((a,b)=>a-b);
+    assert.deepEqual(read(),initial);
+    // An indexed slice visits only the smallest matching buckets, not every
+    // tuple for each request. Index construction is amortized across probes.
+    assert.ok(engine.lastEvaluationStats.candidateFactsExamined<500,JSON.stringify(engine.lastEvaluationStats));
+    const extra=Array.from({length:size},(_,i)=>row(i,i,1000+i));
+    engine.applyChanges({insert:extra});
+    assert.deepEqual(read(),[...initial,...extra.map(f=>f.args[2].value)]);
+    engine.applyChanges({delete:[row(0,0,0),extra[0]]});
+    assert.deepEqual(read(),[...initial.slice(1),...extra.slice(1).map(f=>f.args[2].value)]);
+    if(provenance==="full"){
+      const proof=engine.queryWithProvenance("matched(1001)");
+      assert.equal(proof.length,1);
+      assert.equal(proof[0].provenance.length,2);
+      assert.ok(proof[0].provenance.some(s=>s.startsWith("input:source/3:")));
+    }
+  }
+});

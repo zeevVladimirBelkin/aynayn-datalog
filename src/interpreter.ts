@@ -25,8 +25,19 @@ function occurs(name: string, term: Term, substitution: Substitution): boolean {
   return false;
 }
 export function unify(left: Term, right: Term, input: Substitution): Substitution | null {
-  const substitution = new Map(input);
-  const pending: [Term, Term][] = [[left, right]];
+  return unifyPairs([[left,right]],new Map(input));
+}
+
+/** Unify a complete tuple with one branch-local substitution copy. Process
+ * argument pairs in the same order as successive calls to unify(). */
+export function unifyTuple(left:readonly Term[],right:readonly Term[],input:Substitution):Substitution|null {
+  if(left.length!==right.length)return null;
+  const pending:[Term,Term][]=[];
+  for(let i=left.length-1;i>=0;i--)pending.push([left[i]!,right[i]!]);
+  return unifyPairs(pending,new Map(input));
+}
+
+function unifyPairs(pending:[Term,Term][],substitution:Substitution):Substitution|null {
   while (pending.length) {
     const [a0, b0] = pending.pop()!;
     const a = dereference(a0, substitution), b = dereference(b0, substitution);
@@ -134,6 +145,7 @@ export function propagateDisequalityConstraints(
   constraints: readonly DisequalityConstraint[],
   substitution: Substitution
 ): readonly DisequalityConstraint[] | null {
+  if(!constraints.length)return constraints;
   const pending: DisequalityConstraint[] = [];
   for (const [left, right] of constraints) {
     const a = reify(left, substitution), b = reify(right, substitution);
