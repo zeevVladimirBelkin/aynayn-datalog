@@ -1,0 +1,98 @@
+/*
+SPDX-License-Identifier: CPAL-1.0
+
+The contents of this file are subject to the Common Public Attribution
+License Version 1.0 (the “License”); you may not use this file except in
+compliance with the License. You may obtain a copy of the License at
+https://opensource.org/license/CPAL-1.0. The License is based on the Mozilla
+Public License Version 1.1 but Sections 14 and 15 have been added to cover
+use of software over a computer network and provide for limited attribution
+for the Original Developer.
+In addition, Exhibit A has been modified to be consistent with Exhibit B.
+
+Software distributed under the License is distributed on an “AS IS” basis,
+WITHOUT WARRANTY OF ANY KIND, either express or implied. See the License for
+the specific language governing rights and limitations under the License.
+
+The Original Code is AynAyn Lookup.
+The Initial Developer of the Original Code is Zeev Belkin. All portions of
+the code written by Zeev Belkin are Copyright (c) 2009, 2010, 2011, 2026
+Zeev Belkin. All Rights Reserved.
+*/
+import fs from 'node:fs';
+import path from 'node:path';
+import {createRequire} from 'node:module';
+import {pathToFileURL} from 'node:url';
+import {performance} from 'node:perf_hooks';
+import {parse, referenceField, referenceFields} from '../../dist/index.js';
+import {deriveUrbanPalestinianActionsNative} from './adapter.js';
+const repo = path.resolve(import.meta.dirname, '../..');
+const ext = path.resolve(process.env.AYNAYN_WEB_EXTENSION || path.join(repo, '../../web_extension'));
+const root = path.join(repo,'examples/urban-palestinian');
+const facts = fs.readdirSync(path.join(root,'facts')).filter(n=>n.endsWith('.json')).sort().map(n=>Object.entries(JSON.parse(fs.readFileSync(path.join(root,'facts',n),'utf8'))).flatMap(([p,rows])=>rows.map(row=>p+'('+ (Array.isArray(row)?row:[row]).map(v=>JSON.stringify(v)).join(',')+').')).join('\n')).join('\n');
+const program = parse(facts+'\n'+fs.readFileSync(path.join(root,'urban-palestinian.pl'),'utf8'));
+const foreignPredicates = new Map([['ref_field/3',referenceField],['ref_fields/3',referenceFields]]);
+const foreignPredicateModes = new Map([['ref_field/3',['in','out','out']],['ref_fields/3',['in','in','out']]]);
+const production = await import(pathToFileURL(path.join(ext,'src/lex/palestinian/urban-palestinian-datalog.js')));
+const confidence = await import(pathToFileURL(path.join(ext,'src/lex/tashkeel/confidence.js')));
+const old = production.deriveUrbanPalestinianActions;
+const runNative = (s, provenance) => deriveUrbanPalestinianActionsNative({
+  ...s, program, foreignPredicates, foreignPredicateModes, provenance,
+  markConfidenceThreshold: confidence.markConfidenceThreshold
+});
+const native = s => runNative(s, 'full');
+const tuples = s => runNative(s, 'none');
+const req = createRequire(path.join(ext,'test/urban-palestinian-reading.cjs'));
+const loader = req('./module-loader.cjs');
+const load = loader.loadModule;
+const inputs = [];
+let count=0, differences=0, orderDifferences=0;
+const canonical = x=>JSON.stringify(x,(_,v)=>Array.isArray(v)?Array.from(v).sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b))):v);
+loader.loadModule = (entry,sandbox={},overrides={})=>{
+  const rel = path.relative(ext,entry).replaceAll('\\','/');
+  const prefix = rel.startsWith('src/')?'src':rel.startsWith('dist/chrome/')?'dist/chrome':'dist/firefox';
+  if (prefix !== 'src') return load(entry, sandbox, overrides);
+  const adapter = path.join(ext,prefix,'lex/palestinian/urban-palestinian-datalog.js');
+  return load(entry,sandbox,{...overrides,[adapter]:{deriveUrbanPalestinianActions(s){
+    const a=old(s), b=native(s), c=tuples(s);count++;
+    for (const [mode, result] of [['full',b],['none',c]]) {
+      if(canonical(a)!==canonical(result)){
+        if(differences++<10) console.log('DIFF',mode,s.word,JSON.stringify(a),JSON.stringify(result));
+      } else if(JSON.stringify(a)!==JSON.stringify(result))orderDifferences++;
+    }
+    // clone mutable containers, retain CharacterAttributes (read-only during conversion)
+    inputs.push({...s,characters:Array.from(s.characters),indices:Array.from(s.indices),letters:Array.from(s.letters),readings:new Map(s.readings)});
+    return process.env.NATIVE_REGRESSION==='full'?b:c;
+  }}});
+};
+process.chdir(ext);
+const filename=path.join(ext,'test/urban-palestinian-reading.cjs');
+const Module=req('node:module');
+const m=new Module(filename);m.filename=filename;m.paths=Module._nodeModulePaths(path.dirname(filename));
+m._compile(fs.readFileSync(filename,'utf8').replace('(async () => {','module.exports = (async () => {'),filename);
+await m.exports;
+console.log('Comparisons',count,'action differences',differences,'order differences',orderDifferences);
+const work=inputs.filter((_,i)=>i%3===0);
+const round=(fn)=>{const t=performance.now();for(const s of work)fn(s);return performance.now()-t};
+const stats=()=>{
+  const runners=[['production',old],['native_full',native],['native_none',tuples]];
+  const times=Object.fromEntries(runners.map(([name])=>[name,[]]));
+  for(const [,fn] of runners)round(fn);
+  for(let i=0;i<5;i++){
+    for(let j=0;j<runners.length;j++){
+      const [name,fn]=runners[(i+j)%runners.length];
+      times[name].push(round(fn));
+    }
+  }
+  const median=values=>[...values].sort((a,b)=>a-b)[2];
+  console.log(JSON.stringify({inputs:work.length,rounds:times,medians:Object.fromEntries(Object.entries(times).map(([name,values])=>[name,median(values)]))}));
+};
+if(process.env.PROFILE_NATIVE==='1'){
+ const {Session}=await import('node:inspector');const session=new Session();session.connect();
+ const post=(method,args={})=>new Promise((resolve,reject)=>session.post(method,args,(e,v)=>e?reject(e):resolve(v)));
+ round(native);await post('Profiler.enable');await post('Profiler.start');for(let i=0;i<5;i++)round(native);
+ const {profile}=await post('Profiler.stop');session.disconnect();
+ const samples=new Map();for(const id of profile.samples)samples.set(id,(samples.get(id)||0)+1);
+ console.log(JSON.stringify(profile.nodes.map(n=>({fn:n.callFrame.functionName,file:n.callFrame.url.split('/').at(-1),line:n.callFrame.lineNumber+1,samples:samples.get(n.id)||0})).sort((a,b)=>b.samples-a.samples).slice(0,25)));
+}else stats();
+if(differences || orderDifferences)process.exitCode=1;

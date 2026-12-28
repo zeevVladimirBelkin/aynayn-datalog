@@ -34,3 +34,25 @@ test("enforces a configurable proof bound per fact", () => {
   const engine = evaluateFixpoint(source, { maxProofsPerFact: 1 });
   assert.throws(() => engine.evaluate(), /Maximum proof count per fact exceeded/);
 });
+
+test("tuple-only closure matches proofs and rebuilds on input updates", () => {
+  const source = `
+    edge(a,b). edge(a,c). edge(b,d). edge(c,d).
+    reachable(X,Y) :- edge(X,Y).
+    reachable(X,Y) :- edge(X,Z), reachable(Z,Y).
+    available(X,Y) :- reachable(X,Y), not blocked(Y).
+  `;
+  const full=evaluateFixpoint(source), tuples=evaluateFixpoint(source,{provenance:"none",maxProofsPerFact:1});
+  assert.deepEqual(tuples.evaluate(),full.evaluate());
+  assert.deepEqual(tuples.query("available(X,Y)"),full.query("available(X,Y)"));
+  assert.throws(()=>tuples.queryWithProvenance("available(X,Y)"),/Provenance is disabled/);
+  assert.throws(()=>tuples.rankCandidates({candidates:"available/2", evidence:"evidence/7"}),/requires provenance/);
+  const blocked={predicate:"blocked",args:[{kind:"atom",value:"d"}]};
+  assert.equal(tuples.applyChanges({insert:[blocked]}).recomputed,"full");
+  full.applyChanges({insert:[blocked]});
+  assert.deepEqual(tuples.query("available(X,Y)"),full.query("available(X,Y)"));
+  assert.equal(tuples.query("available(a,d)").length,0);
+  assert.equal(tuples.applyChanges({delete:[blocked]}).recomputed,"full");
+  full.applyChanges({delete:[blocked]});
+  assert.deepEqual(tuples.query("available(X,Y)"),full.query("available(X,Y)"));
+});

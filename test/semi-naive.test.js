@@ -83,3 +83,26 @@ test("generates all combinations when a rule has multiple recursive body relatio
   assert.ok(pairs.some(([x, z]) => x === "a" && z === "d"));
   assert.ok(pairs.some(([x, z]) => x === "b" && z === "d"));
 });
+
+test("skips rule variants with no delta while preserving closure", () => {
+  const extras=Array.from({length:40},(_,i)=>`empty${i}(X) :- missing${i}(X). unused${i}(X) :- empty${i}(X).`).join("\n");
+  const engine=evaluateFixpoint(`
+    edge(a,b). edge(b,c). edge(c,d).
+    reach(X,Y) :- edge(X,Y).
+    reach(X,Y) :- edge(X,Z), reach(Z,Y).
+    ${extras}
+  `);
+  assert.deepEqual(values(engine.query("reach(a,Y)"),"Y"),["b","c","d"]);
+  assert.equal(engine.query("unused0(X)").length,0);
+  // Only the 40 independent seed rules and the reachable closure have deltas.
+  assert.ok(engine.lastEvaluationStats.ruleVariants < 50, JSON.stringify(engine.lastEvaluationStats));
+});
+test("fact limit remains correct after initial insertion and retraction", () => {
+  const engine=evaluateFixpoint("seed(a).", {maxFacts:2});
+  const fact=value=>({predicate:"seed",args:[{kind:"atom",value}]});
+  engine.applyChanges({insert:[fact("b")]});
+  engine.applyChanges({delete:[fact("a")]});
+  engine.applyChanges({insert:[fact("c")]});
+  assert.deepEqual(values(engine.query("seed(X)"),"X"),["b","c"]);
+  assert.throws(()=>engine.applyChanges({insert:[fact("d")]}),/Maximum derived fact count/);
+});

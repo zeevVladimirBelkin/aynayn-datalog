@@ -134,3 +134,27 @@ export function referenceField(args: readonly Term[]): Iterable<readonly Term[]>
   }
   return rows;
 }
+
+/**
+ * Relational projection ref_fields(Reference, Names, Values).
+ * Names is a ground list of atom/string keys; Values is a values(...)
+ * compound containing the corresponding Datalog terms. The compound permits
+ * heterogeneous values. The row succeeds only when every requested own data
+ * property exists. Accessors and inherited properties are never evaluated.
+ */
+export function referenceFields(args: readonly Term[]): Iterable<readonly Term[]> {
+  if (args.length !== 3) throw new Error("ref_fields/3 expected");
+  const reference = args[0]!;
+  const object = getExternalValue<object>(reference);
+  const namesTerm = args[1]!;
+  if (namesTerm.kind !== "list" || namesTerm.tail !== undefined) return [];
+  const values: Term[] = [];
+  for (const item of namesTerm.items) {
+    const name = fieldName(item);
+    if (name === undefined) return [];
+    const descriptor = Object.getOwnPropertyDescriptor(object, name);
+    if (!descriptor || !descriptor.enumerable || !("value" in descriptor)) return [];
+    values.push(valueToTerm(descriptor.value, new Set()));
+  }
+  return [[reference, namesTerm, { kind: "compound", functor: "values", args: values }]];
+}

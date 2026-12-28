@@ -3,7 +3,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   externalRef, createMorphAnalysis, getExternalValue, parse, compileToIR,
-  loadForeignPredicates, FixpointEngine, referenceField
+  loadForeignPredicates, FixpointEngine, referenceField, referenceFields
 } from "../dist/index.js";
 
 test("ref_field reads and enumerates safe own data properties", () => {
@@ -27,6 +27,26 @@ test("ref_field reads and enumerates safe own data properties", () => {
   assert.equal(selected.length, 1);
   assert.equal(selected[0][2].value, "ܡܠܟܐ");
   assert.deepEqual([...referenceField([ref, { kind: "number", value: 1 }, { kind: "variable", name: "Value" }])], []);
+});
+
+test("ref_fields projects multiple own data properties in one relational call", () => {
+  let getterCalls = 0;
+  const value = {
+    pos: "noun", gender: "feminine", number: "singular",
+    root_exists: true, confidence: 0.93, cases: ["nominative"]
+  };
+  Object.defineProperty(value, "computed", { enumerable: true, get() { getterCalls++; return 1; } });
+  const ref = externalRef("morph_analysis", value);
+  const names = { kind: "list", items: ["pos", "gender", "number", "root_exists", "confidence"].map(name => ({ kind: "atom", value: name })) };
+  const rows = [...referenceFields([ref, names, { kind: "variable", name: "Values" }])];
+  assert.equal(rows[0][2].kind, "compound");
+  assert.equal(rows[0][2].functor, "values");
+  assert.deepEqual(rows[0][2].args.map(item => item.value), ["noun", "feminine", "singular", "true", 0.93]);
+  assert.equal(rows[0][2].args[3].kind, "atom");
+  assert.equal(rows[0][2].args[4].kind, "number");
+  assert.equal(getterCalls, 0);
+  const missing = { kind: "list", items: [{ kind: "atom", value: "pos" }, { kind: "atom", value: "missing" }] };
+  assert.deepEqual([...referenceFields([ref, missing, { kind: "variable", name: "Values" }])], []);
 });
 
 test("ref_field does not expose inherited or accessor properties", () => {

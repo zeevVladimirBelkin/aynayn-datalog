@@ -119,7 +119,7 @@ The core engine must not hard-code linguistic implementations. Applications prov
 
 ### 6.1 Opaque references and morphological analyses
 
-The runtime exports `referenceField`, a reusable relational foreign predicate implementing `ref_field(Reference, Field, Value)`. Declare it with `foreign_predicate(module, ref_field, [ref(any), atom, term], [pure, nondeterministic, mode([in, out, out]), export(referenceField)])`; map the logical module to `@aynayn/datalog/runtime` in build configuration (or to an application module that re-exports this helper). A bound Field reads that property; an unbound Field enumerates the object's own enumerable data properties. Only own data properties are exposed: inherited properties and accessors/getters are ignored, so field lookup does not execute application code. Primitive values map to Datalog strings, numbers, and true/false/null atoms; arrays map recursively to Datalog lists; nested objects become opaque `ref(object)` references; an existing external reference is preserved. Unsupported values and circular arrays are rejected.
+The runtime exports `referenceField`, a reusable relational foreign predicate implementing `ref_field(Reference, Field, Value)`. Declare it with `foreign_predicate(module, ref_field, [ref(any), atom, term], [pure, nondeterministic, mode([in, out, out]), export(referenceField)])`; map the logical module to `@aynayn/datalog/runtime` in build configuration (or to an application module that re-exports this helper). A bound Field reads that property; an unbound Field enumerates the object's own enumerable data properties. Only own data properties are exposed: inherited properties and accessors/getters are ignored, so field lookup does not execute application code. Primitive values map to Datalog strings, numbers, and true/false/null atoms; arrays map recursively to Datalog lists; nested objects become opaque `ref(object)` references; an existing external reference is preserved. Unsupported values and circular arrays are rejected. The companion ref_fields(Reference, Names, Values) projects several fields at once; Names is a ground list of atoms and Values is a values(...) compound, allowing heterogeneous strings, numbers, booleans, lists, and references without imposing homogeneous list element types. The projection fails if any requested own data property is absent.
 
 The runtime also exports `createMorphAnalysis()` and the `MorphAnalysisData` / `MorphAnalysisRef` types. A morphological analysis is a separate immutable `ref(morph_analysis)` linked to its source `ref(token)`. Its common envelope contains an ID, language code, optional lemma and part of speech, a source label, and an extensible `features` record. Feature names and values are not prescribed by the engine: language-specific grammars can use categories such as case, state, binyan, stem_class, person, aspect, or their own vocabulary. Feature values are scalar strings, finite numbers, booleans, null, or arrays of those values. The analysis model deliberately does not modify the source token and permits multiple analyses for one token.
 
@@ -128,6 +128,7 @@ Example rule layer:
 ~~~prolog
 :- foreign_module(morphology).
 :- foreign_predicate(morphology, ref_field, [ref(any), atom, term], [pure, nondeterministic, mode([in, out, out]), export(referenceField)]).
+:- foreign_predicate(morphology, ref_fields, [ref(any), list(atom), term], [pure, mode([in, in, out]), export(referenceFields)]).
 
 analysis_token(Analysis, Token) :- analysis(Analysis), ref_field(Analysis, token, Token).
 analysis_lemma(Analysis, Lemma) :- analysis(Analysis), ref_field(Analysis, lemma, Lemma).
@@ -135,6 +136,11 @@ analysis_feature(Analysis, Name, Value) :-
     analysis(Analysis),
     ref_field(Analysis, features, Features),
     ref_field(Features, Name, Value).
+analysis_nominal_profile(Analysis, Pos, Gender, Number) :-
+    analysis(Analysis),
+    ref_field(Analysis, partOfSpeech, Pos),
+    ref_field(Analysis, features, Features),
+    ref_fields(Features, [gender, number], values(Gender, Number)).
 ~~~
 
 This keeps the Datalog language generic: applications can define convenient domain predicates in ordinary rules without adding one FFI export for every token or morphology field.
@@ -220,6 +226,17 @@ Hard constraints cannot be overridden by a sufficiently large score. Candidate e
 When evidence is insufficient to distinguish candidates confidently, an application should preserve the input/MSA reading or return an explicitly uncertain result rather than force a dialectal choice.
 
 ## 8. Proof provenance and recursion
+
+Full source-proof tracking is the default (`provenance: "full"`). For pure
+deterministic batch programs that only need the set of derived tuples,
+`new FixpointEngine(program, { provenance: "none" })` (also supported by
+compiled `createEngine(options)`) avoids constructing and propagating support
+sets. Stratified negation and positive recursion still derive the same tuples.
+Input updates in tuple-only mode rebuild the closure instead of using
+proof-directed maintenance. `queryWithProvenance()` and `rankCandidates()`
+reject this mode explicitly; use full provenance for weighted evidence and
+incremental proof-based maintenance. The limit on proof count per fact applies
+only to full provenance, while iteration and fact limits apply to both modes.
 
 The fixpoint engine stores source-fact provenance and multiple proof supports for derived relation tuples. Provenance propagates through joins and recursive rules. Successful stratified negation records an absence dependency. queryWithProvenance() exposes bindings with their proof sources.
 

@@ -1,0 +1,20 @@
+{
+  "nominal_pos": [
+    "noun",
+    "adjective",
+    "participle"
+  ],
+  "common_article_noun": [
+    "ولد",
+    "بيت",
+    "يوم",
+    "قلب",
+    "قمر"
+  ],
+  "lexicalized_tanwin": [
+    "طبعا",
+    "شكرا",
+    "فعلا",
+    "تقريبا"
+  ]
+}
