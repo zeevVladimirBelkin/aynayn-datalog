@@ -345,3 +345,87 @@ the memoized native runs, the engine recorded 640 cache hits, 4,500 misses and
 enabled, while showing that provenance bookkeeping remains a separate
 performance bottleneck. The benchmark is local and should be repeated on a
 representative browser workload before making broader throughput claims.
+
+
+## Provenance cost and adapter policy
+
+The native adapter now defaults to `provenance: "none"`. This is safe for its
+current contract: each call builds a fresh engine from one input snapshot,
+returns only action relations, and neither exposes proof queries nor performs
+incremental updates. Consumers that need proof inspection, weighted evidence
+ranking, or incremental retraction can still explicitly request full
+provenance.
+
+Full provenance remains enabled by default in the general `FixpointEngine`.
+Its proof supports now use interned source IDs represented as arbitrary-width
+BigInt bitsets. Joins combine provenance with bitwise OR; proof identity is the
+bitset itself, avoiding repeated Set unions, sorted string arrays, and JSON
+serialization. Source names are materialized only for public proof results and
+absence-watch bookkeeping. Retraction builds one source mask and tests proof
+supports with bitwise intersection.
+
+
+### Provenance benchmark (ZEEV-P1, Node v26.14.0)
+
+Four nine-round runs of the same 63-call sample, after the bitset
+implementation, gave these medians (the table reports the median of the four
+run medians to reduce sensitivity to transient machine load):
+
+| Runner | Median across runs |
+|---|---:|
+| Production | 610.5 ms |
+| Native full provenance | 672.1 ms |
+| Native full provenance, memoization disabled | 685.3 ms |
+| Native tuple-only | 529.6 ms |
+
+Full provenance adds about **27%** over tuple-only in this workload. The
+bitset representation preserves all proof and retraction semantics while
+reducing repeated source-set construction; the benchmark does not show a
+large, stable wall-clock reduction from the representation change alone.
+The more consequential optimization for this adapter is disabling provenance
+when it is not consumed. Its default is now tuple-only, while explicit
+`provenance: "full"` remains available. The benchmark's 187 production/native
+comparisons reported zero action differences and zero order differences.
+
+Profiling still shows substantial non-provenance costs in `computeStrata`,
+`matchesConstraints`, and `estimateCall`. Those are separate optimization
+targets and should not be conflated with provenance overhead.
+
+
+## Follow-up runtime optimizations
+
+Three additional optimizations are now implemented:
+
+1. Ordinary `query()` does not enumerate alternative proof supports. Only
+   `queryWithProvenance()` requests and materializes provenance; weighted
+   ranking and rule evaluation keep their existing full-proof semantics.
+2. A `WeakMap` caches immutable static analysis by parsed `Program` identity.
+   Engine instances share lowered clauses, strata, dependency graphs, language
+   declarations, predicate types, rule lists, and negation metadata, while all
+   mutable evaluation state remains per engine. This is most effective when a
+   caller reuses one parsed program across many words.
+3. `addFact` computes nested term identities once and reuses them for tuple
+   identity, indexes, functional dependencies, and negation invalidation.
+   Existing tuple IDs are also passed through base-fact rebuild paths.
+
+The static-plan cache assumes callers do not mutate a parsed `Program` after
+passing it to an engine. This matches the AST's readonly API contract.
+
+### Urban Palestinian parity after these changes
+
+A nine-round run over the same 63-call workload on ZEEV-P1 (Node v26.14.0)
+reported medians:
+
+| Runner | Median |
+|---|---:|
+| Production | 583.4 ms |
+| Native full provenance | 583.3 ms |
+| Native full provenance, memoization disabled | 577.3 ms |
+| Native tuple-only | 428.9 ms |
+
+The tuple-only adapter is approximately **26.5% faster than production** and
+approximately **26.5% faster than native full provenance** in this run. These
+are workload-specific timings, not a general benchmark guarantee. All 187
+production/native comparisons still report zero action differences and zero
+order differences. The benchmark does not exercise the public `query()` API;
+the query-specific saving is covered by the proof-alternative regression test.

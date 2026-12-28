@@ -96,7 +96,8 @@ const stats=()=>{
 if(process.env.PROFILE_NATIVE==='1'){
  const {Session}=await import('node:inspector');const session=new Session();session.connect();
  const post=(method,args={})=>new Promise((resolve,reject)=>session.post(method,args,(e,v)=>e?reject(e):resolve(v)));
- round(native);await post('Profiler.enable');await post('Profiler.start');for(let i=0;i<5;i++)round(native);
+ const profileRunner=process.env.PROFILE_NATIVE_MODE==='none'?tuples:native;
+ round(profileRunner);await post('Profiler.enable');await post('Profiler.start');for(let i=0;i<5;i++)round(profileRunner);
  const {profile}=await post('Profiler.stop');session.disconnect();
  const samples=new Map();for(const id of profile.samples)samples.set(id,(samples.get(id)||0)+1);
  console.log(JSON.stringify(profile.nodes.map(n=>({fn:n.callFrame.functionName,file:n.callFrame.url.split('/').at(-1),line:n.callFrame.lineNumber+1,samples:samples.get(n.id)||0})).sort((a,b)=>b.samples-a.samples).slice(0,25)));

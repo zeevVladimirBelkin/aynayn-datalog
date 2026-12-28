@@ -343,3 +343,47 @@ effects. The runtime does not memoize arbitrary foreign predicates merely
 because they happen to be deterministic in one test. `lastEvaluationStats`
 exposes `memoizationHits`, `memoizationMisses`, and `memoizedPredicateRows` so
 performance can be measured rather than assumed.
+
+
+## Provenance representation and execution modes
+
+Full provenance is represented internally as an arbitrary-width `bigint`
+bitset. Each source identifier is interned once per engine and assigned one
+bit. A proof support is the bitwise union of its source bits; proof identity
+is the bitset itself. This avoids allocating and merging a `Set<string>` at
+every rule join and avoids serializing every source set to JSON for map keys.
+Source strings are materialized in sorted order only when returning public
+proof results or maintaining absence watchers. Incremental retraction builds
+a mask for the removed sources and tests supports with bitwise intersection.
+The representation is not limited to 32 or 64 sources.
+
+The general `FixpointEngine` still defaults to full provenance, preserving
+proof queries, weighted evidence ranking, and incremental proof retraction.
+`provenance: "none"` omits proof storage and uses full closure rebuilds after
+input updates. A one-shot adapter that returns only derived tuples and never
+performs incremental updates should select `none` explicitly.
+
+
+## Query, static-plan, and fact-insertion optimizations
+
+Ordinary `query()` calls evaluate relational results without enumerating proof
+alternatives or materializing provenance strings. This is a query-local choice:
+`queryWithProvenance()` still enumerates every distinct proof support and
+returns its complete provenance. Rule evaluation and weighted ranking retain
+full provenance whenever the engine is configured for it.
+
+A parsed `Program` is treated as immutable. A weakly keyed static plan cache
+shares its lowered program, strata, maximum stratum, dependency edges and
+reverse dependency graph, language declarations, predicate type signatures,
+rule list, derived-predicate set, negation metadata, and pure-foreign-predicate
+modes across `FixpointEngine` instances built from that same Program object.
+Per-engine relations, indexes, memoized foreign rows, proof supports, and
+statistics remain independent. Weak keys allow unused parsed programs and
+plans to be collected.
+
+Fact insertion computes each tuple's recursive term identities once and
+reuses them for the tuple ID, positional indexes, composite indexes, and
+functional-dependency keys. Base-fact IDs are passed through rebuild and
+insertion paths instead of being serialized again. Absence invalidation uses
+the already-computed term keys. Retraction and functional-dependency index
+rebuilds use the same projection strategy.

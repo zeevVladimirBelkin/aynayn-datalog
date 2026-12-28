@@ -119,7 +119,10 @@ export function deriveUrbanPalestinianActionsNative({
   fallbackStem, fallbackArticleCandidate = false, analysis, article,
   word, readings, jimAsZh = false, constructState,
   taMarbutaSystem = "alternating", markConfidenceThreshold = 0.86,
-  foreignPredicates, foreignPredicateModes, provenance = "full",
+  // This adapter is a one-shot projection: it returns action tuples and never
+  // exposes proof queries or applies incremental fact updates. Avoid retaining
+  // proof alternatives here; callers can opt into full provenance explicitly.
+  foreignPredicates, foreignPredicateModes, provenance = "none",
   memoizePurePredicates = true, onStats
 }) {
   const facts = [];
