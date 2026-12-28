@@ -149,9 +149,95 @@ corrected to supply separate letters and diacritics. No linguistic rule was
 retuned against the regression inputs. The six-word table reflects
 the corrected fixtures.
 
+## Language extension experiment (2026-12-28)
+
+The example now exercises all five language additions:
+
+- `record/2` expresses nested MorphAnalysis projections. A shared
+  `analysis_envelope/3` relation materializes the outer projection once, so
+  multiple rules reuse the same part-of-speech and feature references.
+- `predicate_mode/2` declares the access conventions for token positions and
+  adjacency relations. The planner will not run an input-dependent predicate
+  until its input variables are bound.
+- `index/3` declares a composite adjacency index. Functional dependencies
+  assert that token positions and neighboring positions are unique.
+- `sequence/2` replaces the repeated token/next/token chain in the article
+  fallback rules; it expands to ordinary indexed joins before evaluation.
+- Constructive `dif/2` replaces non-constructive `\=` in stem ambiguity
+  detection. The three hard-coded unambiguous-vowel clauses are now one rule
+  driven by the `vowel_alternatives/3` table, with `dif/2` asserting that the
+  two excluded qualities are distinct. The constraint is delayed safely when
+  called before its variables are ground and is propagated through later
+  token/morphology bindings.
+
+The composite-index microbenchmark uses a 40 x 40 relation (1,600 tuples) and
+one two-column lookup. Candidate tuple visits fall from 41 with only automatic
+single-column indexes to 2 with the declared composite index (the requested
+row plus the request row).
+
+The full Datalog suite passes **109/109 tests**. The source adapter and both
+packaged extension builds pass, and all **187 parity comparisons** against the
+production adapter have identical actions and action order.
+
+A repeatable local benchmark on ZEEV-P1 measured 63 adapter calls per round:
+
+| Mode | Production adapter | Native full provenance | Native tuple-only |
+|---|---:|---:|---:|
+| Median, ms | 591.10 | 627.03 | 487.30 |
+
+Full provenance is about 6% slower in this run; tuple-only is about 18% faster.
+The five-round samples vary with machine load, so this is an indicative
+adapter-level result, not a browser or end-to-end MSA throughput claim. The
+new language features preserve parity; the next optimization target is the
+remaining full-provenance overhead, not a semantic rewrite of the rules.
+
 ## Scope and next work
 
 This experiment migrates the Datalog rule input contract and action adapter.
 It deliberately leaves the production resolver and output-application stage
 untouched. The next useful test is a larger independent corpus and browser-runtime
 throughput comparison before production integration.
+
+
+## Rule-source compaction (2026-12-28)
+
+The rule module has now been refactored to use the language extensions rather
+than merely declare them. Against the experiment branch base:
+
+| Measure | Before | After | Reduction |
+|---|---:|---:|---:|
+| `urban-palestinian.pl` lines | 509 | 457 | 10.2% |
+| `urban-palestinian.pl` bytes | 27,023 | 23,610 | 12.6% |
+| `.pl` plus `facts/rule-mappings.json` bytes | 27,023 | 24,696 | 8.6% |
+
+The refactoring uses:
+
+- Structural `record/2` matching and one shared analysis envelope for
+  morphological candidates.
+- `sequence/2` for article and article-assimilation character patterns.
+- `predicate_mode/2`, composite `index/3`, and `functional_dependency/4`
+  declarations for token positions and adjacency.
+- Shared lookup tables for carrier/vowel correspondences, reliable/computed
+  provenance classes, diphthong reflexes, and special feminine endings.
+- Shared predicates for short-o realization, feminine imala context, article
+  elision, nominal ending eligibility, and derived suffix/consumption actions.
+- Constructive disequality constraints for structural term inequality, with
+  residual constraints preserved in query results.
+
+String-valued tables are stored in `facts/rule-mappings.json`; tables whose
+values are Prolog feature-key atoms remain in the rule source, avoiding an
+accidental string/atom mismatch. `mater_vowel/2` is intentionally distinct
+from `carrier_vowel/3`: alif maq??ra participates in final shortening but is
+not newly admitted as a confirmed long-vowel carrier.
+
+Validation after compaction and constructive constraints: **110/110 Datalog tests passed**, and the source,
+Chrome and Firefox regression runs reported **187 action comparisons, zero
+action differences and zero order differences** against the production
+adapter. The six-word native adapter parity test also passes in both full and
+tuple-only evaluation modes.
+
+The adapter benchmark is noisy on this machine. In the latest five-round run,
+medians for 63 calls were 594 ms (production), 632 ms (native full provenance)
+and 480 ms (native tuple-only). This is an adapter-level measurement, not a
+claim of end-to-end transliteration speedup; the main objective of this pass
+was source compactness without changing linguistic behavior.

@@ -1,4 +1,4 @@
-﻿# AynAyn Datalog
+# AynAyn Datalog
 
 A JavaScript-targeting Weighted Datalog compiler and inference engine.
 
@@ -38,6 +38,14 @@ npm run build
 File-based compilation uses compileFileToIR(path). The directive consult('relative/path.pl') or consult('facts.json') is expanded at compile time only. JSON objects map predicate names to arrays: scalar entries create unary facts and array entries create multi-argument facts. Strings, finite numbers, booleans, null, and nested arrays are supported as values. The in-memory compileToIR(source) API intentionally does not resolve file directives.
 
 See [SPEC.md](SPEC.md) for the evolving language and runtime specification.
+
+### Language extensions
+
+- Structural record patterns lower to batched `ref_fields/3` projections, including nested object patterns and `record(Reference, {...})`.
+- Local `predicate_mode/2` declarations provide static input/output safety and mode-aware join scheduling.
+- Composite `index/3` declarations and checked `functional_dependency/4` constraints improve multi-column joins and make relation invariants explicit.
+- Constructive `dif/2` disequality constraints propagate through later bindings in both interpreters and are exposed as residual query constraints.
+- `sequence/2` compiles character sequences into indexed `token/2` and `next/2` joins.
 
 ## License
 

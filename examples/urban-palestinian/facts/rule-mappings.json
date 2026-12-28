@@ -1,0 +1,95 @@
+{
+  "reliable_source": [
+    "original",
+    "unconditional"
+  ],
+  "computed_source": [
+    "statistical",
+    "predicted",
+    "rawi_confirmed",
+    "rawi_unfiltered"
+  ],
+  "carrier_vowel": [
+    [
+      "ا",
+      "a",
+      "ā"
+    ],
+    [
+      "ى",
+      "a",
+      "ā"
+    ],
+    [
+      "ي",
+      "i",
+      "ī"
+    ],
+    [
+      "و",
+      "u",
+      "ū"
+    ]
+  ],
+  "mater_vowel": [
+    [
+      "ا",
+      "a"
+    ],
+    [
+      "ي",
+      "i"
+    ],
+    [
+      "و",
+      "u"
+    ]
+  ],
+  "diphthong_carrier": [
+    [
+      "ي",
+      "ay"
+    ],
+    [
+      "و",
+      "aw"
+    ]
+  ],
+  "diphthong_quality": [
+    [
+      "ay",
+      "e"
+    ],
+    [
+      "aw",
+      "o"
+    ]
+  ],
+  "special_feminine_carrier": [
+    [
+      "R11",
+      "ا"
+    ],
+    [
+      "R12",
+      "و"
+    ]
+  ],
+  "vowel_alternatives": [
+    [
+      "a",
+      "i",
+      "u"
+    ],
+    [
+      "i",
+      "a",
+      "u"
+    ],
+    [
+      "u",
+      "a",
+      "i"
+    ]
+  ]
+}

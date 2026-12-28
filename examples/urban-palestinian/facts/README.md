@@ -14,7 +14,7 @@ A JSON file is an object mapping predicate names to arrays of facts. A scalar it
 }
 ```
 
-Keep declarative rules, derived relations and predicates whose clauses contain bodies in `urban-palestinian.pl`. Put static lexical inventories and enumerations in JSON when the data is easier to inspect as structured lists. Use `.pl` for facts that need Prolog syntax, directives or explanatory local rule structure.
+Keep declarative rules, derived relations and predicates whose clauses contain bodies in `urban-palestinian.pl`. Put static lexical inventories and string-valued enumerations in JSON when the data is easier to inspect as structured lists. Feature-key enumerations whose values must be Prolog atoms remain in `.pl`, because JSON strings are distinct terms. Use `.pl` for facts that need Prolog syntax, directives or explanatory local rule structure.
 
 ## Files
 

@@ -1,9 +1,13 @@
-﻿import { bindingsIdentity, type ArithmeticExpression, type Clause, type Goal, type Predicate, type Program, type Term } from "./ast.js";
+import { bindingsIdentity, termIdentity, type ArithmeticExpression, type Clause, type Goal, type Predicate, type Program, type Term } from "./ast.js";
 import { parse } from "./parser.js";
 
 export type Substitution = Map<string, Term>;
 export type Builtin = (args: readonly Term[], substitution: Substitution) => Iterable<Substitution>;
-export interface QueryResult { readonly bindings: Readonly<Record<string, Term>> }
+export interface QueryResult {
+  readonly bindings: Readonly<Record<string, Term>>;
+  /** Residual constructive disequalities, reified in the returned bindings. */
+  readonly constraints?: readonly DisequalityConstraint[];
+}
 export interface InterpreterOptions { readonly maxDepth?: number; readonly maxSolutions?: number; readonly foreignFunctions?: ReadonlyMap<string, (...args: unknown[]) => unknown> }
 
 function dereference(term: Term, substitution: Substitution): Term {
@@ -107,6 +111,35 @@ export function reify(term: Term, s: Substitution): Term {
   if (t.kind === "list") return { ...t, items:t.items.map((x)=>reify(x,s)), ...(t.tail ? {tail:reify(t.tail,s)} : {}) };
   return t;
 }
+export type DisequalityConstraint = readonly [Term, Term];
+
+/** Add a constructive disequality. A potentially unifiable pair is delayed until
+ * later bindings either make it definitely different or make the branch fail. */
+export function addDisequalityConstraint(
+  left: Term,
+  right: Term,
+  substitution: Substitution,
+  constraints: readonly DisequalityConstraint[]
+): readonly DisequalityConstraint[] | null {
+  const a = reify(left, substitution), b = reify(right, substitution);
+  if (termIdentity(a) === termIdentity(b)) return null;
+  if (!unify(a, b, substitution)) return constraints;
+  return [...constraints, [a, b] as const];
+}
+
+/** Propagate delayed disequalities after a substitution change. */
+export function propagateDisequalityConstraints(
+  constraints: readonly DisequalityConstraint[],
+  substitution: Substitution
+): readonly DisequalityConstraint[] | null {
+  const pending: DisequalityConstraint[] = [];
+  for (const [left, right] of constraints) {
+    const a = reify(left, substitution), b = reify(right, substitution);
+    if (termIdentity(a) === termIdentity(b)) return null;
+    if (unify(a, b, substitution)) pending.push([a, b]);
+  }
+  return pending;
+}
 export class ReferenceInterpreter {
   private readonly index = new Map<string, Clause[]>();
   private readonly builtins = new Map<string, Builtin>();
@@ -127,10 +160,13 @@ export class ReferenceInterpreter {
     const visit=(t:Term)=>{ if(t.kind==="variable" && t.name!=="_") variables.add(t.name); else if(t.kind==="compound") t.args.forEach(visit); else if(t.kind==="list") {t.items.forEach(visit); if(t.tail) visit(t.tail);} };
     for(const g of goals) this.visitGoal(g,visit);
     const results: QueryResult[]=[]; const seen=new Set<string>(); let count=0;
-    for(const s of this.solve(goals,new Map(),0)) {
+    for(const state of this.solve(goals,new Map(),0)) {
       if(count++ >= this.maxSolutions) throw new Error("Maximum query solution count exceeded");
+      const s=state.substitution;
       const bindings:Record<string,Term>={}; for(const name of variables) { const value=reify({kind:"variable",name},s); if(value.kind!=="variable" || value.name!==name) bindings[name]=value; }
-      const key=bindingsIdentity(bindings); if(!seen.has(key)){seen.add(key);results.push({bindings});}
+      const constraints=state.constraints.map(([left,right])=>[reify(left,s),reify(right,s)] as const);
+      const key=bindingsIdentity(bindings)+"|"+JSON.stringify(constraints.map(([left,right])=>[termIdentity(left),termIdentity(right)]));
+      if(!seen.has(key)){seen.add(key);results.push({bindings,...(constraints.length?{constraints}:{})});}
     }
     return results;
   }
@@ -140,38 +176,47 @@ export class ReferenceInterpreter {
     else if(g.kind==="unify" || g.kind==="compare") {visit(g.left);visit(g.right);}
     else {visit(g.target); const walk=(e:ArithmeticExpression)=>{if(e.kind==="variable") visit({kind:"variable",name:e.name}); else if(e.kind==="binary"){walk(e.left);walk(e.right);} else if(e.kind==="unary") walk(e.operand); else if(e.kind==="call") e.args.forEach(visit);};walk(g.expression);}
   }
-  private *solve(goals:readonly Goal[], substitution:Substitution, depth:number):Iterable<Substitution> {
+  private *solve(goals:readonly Goal[], substitution:Substitution, depth:number, constraints:readonly DisequalityConstraint[]=[]):Iterable<{readonly substitution:Substitution;readonly constraints:readonly DisequalityConstraint[]}> {
     if(depth>this.maxDepth) throw new Error("Maximum evaluation depth exceeded (possible recursion cycle)");
-    if(!goals.length) { yield substitution; return; }
+    if(!goals.length) { yield {substitution,constraints}; return; }
     const [goal,...rest]=goals;
     if (!goal) return;
-    if(goal.kind==="unify") { const s=unify(goal.left,goal.right,substitution); if(s) yield* this.solve(rest,s,depth); return; }
+    if(goal.kind==="unify") {
+      const s=unify(goal.left,goal.right,substitution),pending=s&&propagateDisequalityConstraints(constraints,s);
+      if(s&&pending) yield* this.solve(rest,s,depth,pending); return;
+    }
     if(goal.kind==="compare") {
       const a=reify(goal.left,substitution), b=reify(goal.right,substitution);
-      if(goal.operator==="=") {const s=unify(a,b,substitution); if(s) yield* this.solve(rest,s,depth); return;}
-      if(goal.operator==="\\=") {if(!unify(a,b,substitution)) yield* this.solve(rest,substitution,depth); return;}
+      if(goal.operator==="=") {const s=unify(a,b,substitution),pending=s&&propagateDisequalityConstraints(constraints,s); if(s&&pending) yield* this.solve(rest,s,depth,pending); return;}
+      if(goal.operator==="\\=") {if(!unify(a,b,substitution)) yield* this.solve(rest,substitution,depth,constraints); return;}
       if(!isGround(a,substitution)||!isGround(b,substitution)) throw new Error("Comparison operands must be ground");
       const av=numeric(a,substitution), bv=numeric(b,substitution);
       const ok=goal.operator==="<"?av<bv:goal.operator==="=<"?av<=bv:goal.operator===">"?av>bv:av>=bv;
-      if(ok) yield* this.solve(rest,substitution,depth); return;
+      if(ok) yield* this.solve(rest,substitution,depth,constraints); return;
     }
     if(goal.kind==="is") {
-      const value=evaluateArithmetic(goal.expression,substitution,this.foreignFunctions); const s=unify(goal.target,{kind:"number",value},substitution); if(s) yield* this.solve(rest,s,depth); return;
+      const value=evaluateArithmetic(goal.expression,substitution,this.foreignFunctions),s=unify(goal.target,{kind:"number",value},substitution),pending=s&&propagateDisequalityConstraints(constraints,s); if(s&&pending) yield* this.solve(rest,s,depth,pending); return;
     }
     if(goal.kind==="not") {
       if(!this.goalVariablesGround(goal.goal,substitution)) throw new Error("Negation requires all variables to be ground (safe negation)");
       const iterator=this.solve([goal.goal],new Map(substitution),depth+1)[Symbol.iterator]();
-      if(iterator.next().done) yield* this.solve(rest,substitution,depth);
+      if(iterator.next().done) yield* this.solve(rest,substitution,depth,constraints);
       return;
     }
     const predicate=goal.predicate; const key=this.key(predicate);
+    if(key==="dif/2") {
+      const pending=addDisequalityConstraint(predicate.args[0]!,predicate.args[1]!,substitution,constraints);
+      if(pending) yield* this.solve(rest,substitution,depth,pending);
+      return;
+    }
     const builtin=this.builtins.get(key);
-    if(builtin) { for(const s of builtin(predicate.args,substitution)) yield* this.solve(rest,s,depth); return; }
+    if(builtin) { for(const s of builtin(predicate.args,substitution)) {const pending=propagateDisequalityConstraints(constraints,s);if(pending)yield* this.solve(rest,s,depth,pending);} return; }
     for(const clause of this.index.get(key) ?? []) {
       const fresh=freshClause(clause,++this.freshId);
       let s:Substitution|null=new Map(substitution);
       for(let i=0;i<predicate.args.length && s;i++) s=unify(predicate.args[i]!,fresh.head.args[i]!,s);
-      if(s) yield* this.solve([...fresh.body,...rest],s,depth+1);
+      const pending=s&&propagateDisequalityConstraints(constraints,s);
+      if(s&&pending) yield* this.solve([...fresh.body,...rest],s,depth+1,pending);
     }
   }
   private goalVariablesGround(goal:Goal,s:Substitution):boolean {

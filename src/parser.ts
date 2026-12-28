@@ -15,7 +15,7 @@ class Lexer {
     if (/[0-9]/.test(c)) return this.readNumber(start);
     if (c === "'" || c === '"') return this.readString(c, start);
     for (const symbol of [":-", "\\+", "\\=", "=<", ">="]) if (this.source.startsWith(symbol, this.offset)) return this.readSymbol(symbol, start);
-    if ("()[],.|+-*/<>=".includes(c)) return this.readSymbol(c, start);
+    if ("()[]{},.|+-*/<>=:".includes(c)) return this.readSymbol(c, start);
     throw new ParseError(`Unexpected character ${JSON.stringify(c)}`, start);
   }
   private skipTrivia(): void {
@@ -92,6 +92,21 @@ export class Parser {
       return { kind: "compound", functor: t.value, args };
     }
     if (this.accept("[")) { const items: Term[] = []; if (!this.accept("]")) { do { items.push(this.parseTerm()); } while (this.accept(",")); this.expect("]"); } return { kind: "list", items }; }
+    if (this.accept("{")) {
+      const fields: Term[] = [], names = new Set<string>();
+      if (!this.accept("}")) {
+        do {
+          const field = this.current;
+          if (field.kind !== "atom" && field.kind !== "string") throw new ParseError("Record field name must be an atom or string", this.location());
+          this.advance(); this.expect(":");
+          if (names.has(field.value)) throw new ParseError("Duplicate record field " + field.value, {offset:field.offset,line:field.line,column:field.column,...(this.sourceFile?{file:this.sourceFile}:{})});
+          names.add(field.value);
+          fields.push({kind:"compound",functor:"$field",args:[{kind:"atom",value:field.value},this.parseTerm()]});
+        } while (this.accept(","));
+        this.expect("}");
+      }
+      return {kind:"compound",functor:"$record",args:fields};
+    }
     if (this.accept("(")) { const term = this.parseTerm(); this.expect(")"); return term; }
     throw new ParseError("Expected term", this.location());
   }

@@ -2,6 +2,7 @@
 import { parse } from "./parser.js";
 import { readForeignDeclarations, readForeignPredicateDeclarations, type ForeignArgumentMode, type ForeignFunctionDeclaration, type ForeignPredicateDeclaration } from "./ffi.js";
 import { validateProgramTypes } from "./types.js";
+import { lowerLanguageSyntax, readLanguageDeclarations, type PredicateMode } from "./language.js";
 
 export interface ProgramIR {
   readonly irVersion: 1;
@@ -88,19 +89,21 @@ function goalVars(goal:Goal):Set<string> {
   return out;
 }
 function predicateKey(p:Predicate):string{return `${p.name}/${p.args.length}`;}
-function validateSafety(program:Program,foreignModes:ReadonlyMap<string,readonly ForeignArgumentMode[]> = new Map()):void {
+function validateSafety(program:Program,foreignModes:ReadonlyMap<string,readonly ForeignArgumentMode[]> = new Map(),localModes:ReadonlyMap<string,readonly PredicateMode[]> = new Map()):void {
   for(const clause of program.clauses){
     const bound=new Set<string>();
     for(const goal of clause.body){
       if(goal.kind==="call"){
-        const modes=foreignModes.get(predicateKey(goal.predicate));
+        const id=predicateKey(goal.predicate),modes=foreignModes.get(id)??localModes.get(id);
         if(modes){
+          if(modes.length!==goal.predicate.args.length)throw new CompileError("Predicate mode arity mismatch for "+id);
           goal.predicate.args.forEach((arg,index)=>{
             const vars=new Set<string>();variables(arg,vars);
             const mode=modes[index]??"any";
             if(mode==="in"||mode==="inout"){
-              for(const variable of vars)if(!bound.has(variable))throw new CompileError("Unsafe foreign predicate "+predicateKey(goal.predicate)+": input variable "+variable+" is not bound by a preceding positive goal");
-            } else vars.forEach((variable)=>bound.add(variable));
+              for(const variable of vars)if(!bound.has(variable))throw new CompileError("Unsafe predicate "+id+": input variable "+variable+" is not bound by a preceding positive goal");
+            }
+            if(mode==="out"||mode==="inout"||mode==="any")vars.forEach((variable)=>bound.add(variable));
           });
         } else goalVars(goal).forEach((v)=>bound.add(v));
         continue;
@@ -145,11 +148,12 @@ function validateStratification(edges:ProgramIR["dependencies"]):void {
   }
 }
 export function compileToIR(source:string,options:CompileOptions={}):ProgramIR {
-  const program=parse(source);
-  if(program.directives.some((directive)=>directive.name==="consult"))throw new CompileError("consult/1 is a compile-time file directive; use compileFileToIR()");
+  const parsed=parse(source);
+  if(parsed.directives.some((directive)=>directive.name==="consult"))throw new CompileError("consult/1 is a compile-time file directive; use compileFileToIR()");
+  const language=readLanguageDeclarations(parsed),program=lowerLanguageSyntax(parsed);
   const foreignFunctions=readForeignDeclarations(program);
   const foreignPredicates=readForeignPredicateDeclarations(program);
-  validateSafety(program,new Map(foreignPredicates.map((declaration)=>[declaration.name+"/"+declaration.argumentTypes.length,declaration.argumentModes])));
+  validateSafety(program,new Map(foreignPredicates.map((declaration)=>[declaration.name+"/"+declaration.argumentTypes.length,declaration.argumentModes])),language.modes);
   for(const declaration of foreignPredicates){
     const id=declaration.name+"/"+declaration.argumentTypes.length;
     if(program.clauses.some((clause)=>predicateKey(clause.head)===id))throw new CompileError("Foreign predicate conflicts with a local predicate: "+id);
@@ -160,9 +164,10 @@ export function compileToIR(source:string,options:CompileOptions={}):ProgramIR {
   return {irVersion:1,clauses:program.clauses,directives:program.directives,foreignFunctions,foreignPredicates,dependencies:deps};
 }
 export async function compileFileToIR(entryFile:string,options:CompileOptions={}):Promise<ProgramIR> {
-  const program=await loadProgramFile(entryFile);
+  const parsed=await loadProgramFile(entryFile);
+  const language=readLanguageDeclarations(parsed),program=lowerLanguageSyntax(parsed);
   const foreignFunctions=readForeignDeclarations(program), foreignPredicates=readForeignPredicateDeclarations(program);
-  validateSafety(program,new Map(foreignPredicates.map((d)=>[d.name+"/"+d.argumentTypes.length,d.argumentModes])));
+  validateSafety(program,new Map(foreignPredicates.map((d)=>[d.name+"/"+d.argumentTypes.length,d.argumentModes])),language.modes);
   for(const declaration of foreignPredicates){
     const id=declaration.name+"/"+declaration.argumentTypes.length;
     if(program.clauses.some((clause)=>predicateKey(clause.head)===id))throw new CompileError("Foreign predicate conflicts with a local predicate: "+id);

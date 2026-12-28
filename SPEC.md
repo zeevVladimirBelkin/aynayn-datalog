@@ -1,4 +1,4 @@
-﻿# AynAyn Datalog — Language and Runtime Specification
+# AynAyn Datalog — Language and Runtime Specification
 
 **Status:** Draft, prototype in progress
 **License:** MPL-2.0
@@ -49,6 +49,21 @@ compileFileToIR(entryFile, options) is the Node.js file-based compilation entryp
 A JSON property value must be an array. Each scalar array entry creates a unary fact; each array entry creates a fact whose elements are its arguments. Strings become Datalog strings, finite numbers become numeric terms, booleans become true/false atoms, null becomes the null atom, and nested arrays become Datalog lists. Objects and non-finite numbers are rejected. This convention also permits a list-valued argument by nesting its array inside a row array.
 
 The loader resolves canonical paths, loads each file once, detects active dependency cycles, and records the originating file and approximate source location on each clause. Non-consult directives are retained and validated normally. The source-string compileToIR() API does not access the filesystem and rejects consult/1; use compileFileToIR() for file-based programs.
+
+### 3.2 Structural patterns, modes, indexes, and sequences
+
+The compiler supports four source-level constructs that lower to ordinary Datalog goals or runtime index metadata. They do not add language-specific behavior to the engine.
+
+**Structural record patterns.** In a rule body, an object-shaped term such as `analysis(Id, { partOfSpeech: Pos, features: { gender: "feminine", number: "singular" } })` matches own enumerable data fields on the referenced host object. The compiler lowers each record projection to `ref_fields/3`, using one batched projection per record level. Nested records require nested opaque references. The helper deliberately ignores inherited properties and accessors; missing fields make the pattern fail. The program must declare `ref_fields/3` as a relational foreign predicate with input modes for the reference and field-name list and an output mode for the `values(...)` tuple. The equivalent explicit form is `record(Reference, { field: Value })`, useful when the relation yielding the reference is unary. Structural records are body patterns only; they are not Datalog fact literals or rule-head constructors.
+
+**Predicate modes.** `:- predicate_mode(Name, [in, out, ...]).` declares one mode per argument for a local predicate. `in` requires a ground argument before invocation; `out` declares produced bindings; `inout` requires a ground input and may further constrain it; `any` may be either input or output. The compiler checks mode arity and variable safety in source order. The runtime join planner does not move an `in`/`inout` call ahead of the goal that supplies its input. Modes are declarations of the relation's intended calling convention; they do not change its logical result set.
+
+**Indexes and functional dependencies.** `:- index(Name, Arity, [Positions]).` declares a composite hash index using one-based argument positions. Single-column indexes are maintained automatically; declared composite indexes are used when all indexed positions are bound. `:- functional_dependency(Name, Arity, [DeterminantPositions], [DependentPositions]).` asserts that equal determinant tuples must have equal dependent tuples. The engine checks the constraint for initial facts, derived tuples, and batch insertions; a rejected update is validated before the base-fact store is mutated. Deletions update both composite indexes and dependency state. These declarations are semantic assertions, not speculative optimizer hints: declare a dependency only when it is true for every valid relation state.
+
+**Sequence patterns.** `sequence(Start, [Item1, Item2, ...])` is a compile-time macro for character/token relations: it expands to `token(Position, Item)` and `next(Position, NextPosition)` goals for each adjacent item. The first argument is the starting position; each list item is matched against the corresponding token value. `_` is treated as an independent wildcard at each position. At least one item is required. The expansion happens before safety analysis, stratification, and code generation, so the runtime executes ordinary indexed relation joins.
+
+
+**Constructive disequality constraints.** `dif(Left, Right)` posts a structural disequality constraint. If the terms are already identical under the current substitution, the branch fails. If they cannot unify, the constraint is already satisfied. If they could still become equal, the pair is retained and rechecked after every subsequent binding; a binding that makes the terms identical rejects that branch, while a binding that makes them non-unifiable discharges the constraint. This works recursively for atoms, strings, numbers, compounds, lists and opaque references. Unlike `\=`, `dif/2` is safe to call before its arguments are ground. It is a built-in constraint, not a relation or dependency edge, and forms a join-planner barrier: preceding positive goals may bind its variables, but calls are not reordered across it. Both the reference interpreter and fixpoint engine implement the same semantics. Query results expose any still-residual pairs in the optional `constraints` field. This is constructive structural disequality, not a complete CLP(FD) system: finite numeric domains, arithmetic propagation and general constraint solving are not yet implemented.
 
 ## 4. Foreign-function interface
 
