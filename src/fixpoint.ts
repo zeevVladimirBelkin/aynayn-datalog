@@ -1,10 +1,11 @@
 import { bindingsIdentity, freezeTerm, isTermIdentityStable, termIdentity, type ArithmeticExpression, type Clause, type Goal, type Predicate, type Program, type Term } from "./ast.js";
 import { parse } from "./parser.js";
 import { emptyFDState, postFDConstraint, propagateFDConstraints, type FiniteDomainState } from "./constraints.js";
-import { addDisequalityConstraint, evaluateArithmetic, isGround, propagateDisequalityConstraints, reify, unify, unifyTuple, type DisequalityConstraint, type QueryResult, type Substitution } from "./interpreter.js";
+import { addDisequalityConstraint, evaluateArithmetic, isGround, propagateDisequalityConstraints, reify, unify, unifyTuple, cloneSubstitution, createSubstitution, UnificationWorkspace, type DisequalityConstraint, type QueryResult, type Substitution, type SubstitutionStorageMode } from "./interpreter.js";
 import { scoreCandidates, type CandidateEvidence, type CandidateScore } from "./weighted.js";
 import { optimizeWeightedForest, type ForestOptions, type ForestResult } from "./weighted-forest.js";
 import { TermInterner } from "./term-interner.js";
+import { createRelationRows, relationTermIds, type RelationRows, type RelationStorageMode } from "./relation-store.js";
 import { readPredicateTypeSignatures, validatePredicateArguments, type PredicateTypeSignatures } from "./types.js";
 import type { ForeignArgumentMode, ForeignPredicate } from "./ffi.js";
 import { lowerLanguageSyntax, readLanguageDeclarations, type FunctionalDependency } from "./language.js";
@@ -33,7 +34,6 @@ export interface FixpointEvaluationStats {
   readonly memoizationMisses: number;
   readonly memoizedPredicateRows: number;
 }
-type RelationRows = ReadonlyMap<string,readonly Term[]>;
 type GoalRelationOverrides = ReadonlyMap<Goal,RelationRows>;
 export interface FixpointOptions {
   readonly maxIterations?: number;
@@ -43,6 +43,10 @@ export interface FixpointOptions {
   readonly provenance?: "full" | "none";
   /** Disable memoization of predicates declared pure (primarily for benchmarking). */
   readonly memoizePurePredicates?: boolean;
+  /** Experimental storage backend; `rows` remains the compatibility default. */
+  readonly relationStorage?: RelationStorageMode;
+  /** Experimental array-backed substitutions; `map` remains the default. */
+  readonly substitutionStorage?: SubstitutionStorageMode;
   readonly foreignFunctions?: ReadonlyMap<string, (...args: unknown[]) => unknown>;
   readonly foreignPredicates?: ReadonlyMap<string, ForeignPredicate>;
   readonly foreignPredicateModes?: ReadonlyMap<string, readonly ForeignArgumentMode[]>;
@@ -227,7 +231,10 @@ function staticProgramPlan(program:Program):StaticProgramPlan{
 }
 export class FixpointEngine {
   private readonly program:Program;
-  private readonly relations=new Map<string,Map<string,readonly Term[]>>();
+  private readonly relations=new Map<string,RelationRows>();
+  private readonly relationStorage:RelationStorageMode;
+  private readonly substitutionStorage:SubstitutionStorageMode;
+  private readonly unificationWorkspace=new UnificationWorkspace();
   private readonly baseFacts=new Map<string,Map<string,readonly Term[]>>();
   private readonly proofs=new Map<string,Map<string,Map<bigint,bigint>>>();
   private readonly provenanceSourceBits=new Map<string,bigint>();
@@ -282,6 +289,8 @@ export class FixpointEngine {
     this.maxIterations=options.maxIterations??1000;this.maxFacts=options.maxFacts??100000;
     this.maxProofsPerFact=options.maxProofsPerFact??128;
     this.trackProvenance=options.provenance!=="none";
+    this.relationStorage=options.relationStorage??"rows";
+    this.substitutionStorage=options.substitutionStorage??"map";
     this.foreignFunctions=options.foreignFunctions??new Map();this.foreignPredicates=options.foreignPredicates??new Map();this.foreignPredicateModes=options.foreignPredicateModes??new Map();
     this.pureForeignPredicateModes=options.memoizePurePredicates===false?new Map():plan.pureForeignPredicateModes;
     this.headEvaluators=options.headEvaluators??new Map();this.strata=plan.strata;this.maxStratum=plan.maxStratum;
@@ -659,7 +668,7 @@ export class FixpointEngine {
     overrides:GoalRelationOverrides|undefined,
     deltaTarget:Map<string,Map<string,readonly Term[]>>|undefined
   ):void{
-    for(const proof of this.solveProofGoals(rule.body,{substitution:new Map(),provenance:0n},0,overrides,undefined,ruleIndex)){
+    for(const proof of this.solveProofGoals(rule.body,{substitution:this.newSubstitution(),provenance:0n},0,overrides,undefined,ruleIndex)){
       const evaluator=this.headEvaluators.get(ruleIndex);
       const tuple=evaluator
         ? (this.stats.compiledHeadEvaluations++,evaluator(proof.substitution,reify))
@@ -677,6 +686,9 @@ export class FixpointEngine {
         }
       }
     }
+  }
+  private newSubstitution():Substitution {
+    return createSubstitution(this.substitutionStorage);
   }
   query(goalSource:string):QueryResult[]{
     const results=this.queryProofResults(goalSource,false),seen=new Set<string>(),unique:QueryResult[]=[];
@@ -696,7 +708,7 @@ export class FixpointEngine {
     const goals=lowerLanguageSyntax({...parsedQuery,directives:this.program.directives}).clauses[0]!.body;
     const variables=new Set<string>();for(const goal of goals)collectVariables(goal,variables);
     const results:QueryProofResult[]=[],seen=new Set<string>();
-    for(const proof of this.solveProofGoals(goals,{substitution:new Map(),provenance:0n},0,undefined,undefined,undefined,includeProvenance)){
+    for(const proof of this.solveProofGoals(goals,{substitution:this.newSubstitution(),provenance:0n},0,undefined,undefined,undefined,includeProvenance)){
       const bindings:Record<string,Term>={};
       for(const name of variables){const value=reify({kind:"variable",name},proof.substitution);if(value.kind!=="variable"||value.name!==name)bindings[name]=value;}
       const provenance=includeProvenance?this.materializeProvenance(proof.provenance):[];
@@ -789,8 +801,8 @@ export class FixpointEngine {
     validatePredicateArguments(this.predicateTypes,predicateKey,tuple);
     // Compute recursive term identities once. The tuple ID and all indexes/FD
     // keys are projections of this one array; avoid walking compound terms again.
-    const termKeys=this.rowTermIds(tuple),id=knownTupleId??("tuple:["+termKeys.join(",")+"]");
-    const rows=this.relations.get(predicateKey)??new Map<string,readonly Term[]>();
+    const termKeys=this.rowTermIds(tuple),id=knownTupleId??("tuple:["+Array.from(termKeys).join(",")+"]");
+    const rows=this.relations.get(predicateKey)??createRelationRows(this.relationStorage,this.termInterner);
     const tupleAdded=!rows.has(id);
     if(tupleAdded){
       for(const dependency of this.functionalDependencies.get(predicateKey)??[]){
@@ -799,7 +811,7 @@ export class FixpointEngine {
         if(previous!==undefined&&previous!==compositeValueKeyFromTermKeys(termKeys,dependency.dependent))throw new Error("Functional dependency violation for "+predicateKey+" ("+fdKey+")");
       }
       if(this.factCount>=this.maxFacts)throw new Error("Maximum derived fact count exceeded");
-      rows.set(id,tuple);this.relations.set(predicateKey,rows);this.factCount++;
+      rows.set(id,tuple,termKeys);this.relations.set(predicateKey,rows);this.factCount++;
       const relationIndexes=this.indexes.get(predicateKey)??new Map<number,Map<number,Set<string>>>();
       tuple.forEach((term,position)=>{
         const positionIndex=relationIndexes.get(position)??new Map<number,Set<string>>();
@@ -846,7 +858,9 @@ export class FixpointEngine {
       return mode!=="in"&&mode!=="inout"||isGround(argument,substitution);
     });
   }
-  private rowTermIds(tuple:readonly Term[]):Uint32Array{
+  private rowTermIds(tuple:readonly Term[]):ArrayLike<number>{
+    const columnarIds=(tuple as readonly Term[] & {readonly [relationTermIds]?:ArrayLike<number>})[relationTermIds];
+    if(columnarIds)return columnarIds;
     const cacheable=Object.isFrozen(tuple)&&tuple.every(isTermIdentityStable);
     if(cacheable){const cached=this.tupleTermIds.get(tuple);if(cached)return cached;}
     const ids=Uint32Array.from(tuple,term=>this.termKey(term));
@@ -986,21 +1000,21 @@ export class FixpointEngine {
     const rest=useMask?goals:[...goals.slice(0,goalIndex),...goals.slice(goalIndex+1)];
     const continueWith=(next:ProofState)=>useMask?this.solveProofGoals(goals,next,depth,relationOverrides,nextMask,ruleIndex,collectProvenance):this.solveProofGoals(rest,next,depth,relationOverrides,undefined,ruleIndex,collectProvenance);
     if(goal.kind==="unify"){
-      const next=unify(goal.left,goal.right,state.substitution),constraints=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
+      const next=unify(goal.left,goal.right,state.substitution,this.unificationWorkspace),constraints=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
       if(next&&constraints&&fd)yield* continueWith({...state,substitution:next,constraints,fd});return;
     }
     if(goal.kind==="is"){
       const value=evaluateArithmetic(goal.expression,state.substitution,this.foreignFunctions);
-      const next=unify(goal.target,{kind:"number",value},state.substitution),constraints=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
+      const next=unify(goal.target,{kind:"number",value},state.substitution,this.unificationWorkspace),constraints=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
       if(next&&constraints&&fd)yield* continueWith({...state,substitution:next,constraints,fd});return;
     }
     if(goal.kind==="compare"){
       const a=reify(goal.left,state.substitution),b=reify(goal.right,state.substitution);
       if(goal.operator==="="){
-        const next=unify(a,b,state.substitution),constraints=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
+        const next=unify(a,b,state.substitution,this.unificationWorkspace),constraints=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
         if(next&&constraints&&fd)yield* continueWith({...state,substitution:next,constraints,fd});return;
       }
-      if(goal.operator==="\\="){if(!unify(a,b,state.substitution))yield* continueWith(state);return;}
+      if(goal.operator==="\\="){if(!unify(a,b,state.substitution,this.unificationWorkspace))yield* continueWith(state);return;}
       if(!isGround(a,state.substitution)||!isGround(b,state.substitution))throw new Error("Comparison operands must be ground");
       const x=numeric(a,state.substitution),y=numeric(b,state.substitution);
       const ok=goal.operator==="<"?x<y:goal.operator==="=<"?x<=y:goal.operator===">"?x>y:x>=y;
@@ -1013,7 +1027,7 @@ export class FixpointEngine {
         const token="absence:"+groundedGoalIdentity(goal.goal,state.substitution),rules=this.negationRuleDependencies.get(token)??new Set<number>();
         rules.add(ruleIndex);this.negationRuleDependencies.set(token,rules);
       }
-      const found=this.solveProofGoals([goal.goal],{substitution:new Map(state.substitution),provenance:0n,constraints:state.constraints??emptyDisequalities,fd:emptyFDState},depth+1,undefined,undefined,undefined,false)[Symbol.iterator]().next();
+      const found=this.solveProofGoals([goal.goal],{substitution:cloneSubstitution(state.substitution),provenance:0n,constraints:state.constraints??emptyDisequalities,fd:emptyFDState},depth+1,undefined,undefined,undefined,false)[Symbol.iterator]().next();
       if(found.done){
         if(!collectProvenance)yield* continueWith(state);
         else {
@@ -1031,13 +1045,14 @@ export class FixpointEngine {
     }
     if(k==="labeling/1"){
       const list=predicate.args[0]!;if(list.kind!=="list"||list.tail)throw new Error("labeling/1 expects a proper list of finite-domain variables");
+      const workspace=this.unificationWorkspace;
       const label=function*(index:number,s:Substitution,fdState:FiniteDomainState):Iterable<{substitution:Substitution;fd:FiniteDomainState}> {
         if(index>=list.items.length){yield {substitution:s,fd:fdState};return;}
         const value=reify(list.items[index]!,s);
         if(value.kind==="number"){yield* label(index+1,s,fdState);return;}
         if(value.kind!=="variable")throw new Error("labeling/1 accepts only integer variables");
         const domain=fdState.domains.get(value.name);if(!domain)throw new Error("labeling/1 variable has no finite domain: "+value.name);
-        for(const n of domain){const next=unify(value,{kind:"number",value:n},s),pending=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),nextFD=next&&pending&&propagateFDConstraints(fdState,next);if(next&&pending&&nextFD)yield* label(index+1,next,nextFD);}
+        for(const n of domain){const next=unify(value,{kind:"number",value:n},s,workspace),pending=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),nextFD=next&&pending&&propagateFDConstraints(fdState,next);if(next&&pending&&nextFD)yield* label(index+1,next,nextFD);}
       };
       for(const result of label(0,state.substitution,state.fd??emptyFDState))yield* continueWith({...state,substitution:result.substitution,fd:result.fd});
       return;
@@ -1087,7 +1102,7 @@ export class FixpointEngine {
       for(const row of rows){
         if(row.length!==predicate.args.length)throw new Error("Foreign predicate "+k+" returned an incorrect tuple arity");
         validatePredicateArguments(this.predicateTypes,k,row);
-        const next=unifyTuple(predicate.args,row,state.substitution);
+        const next=unifyTuple(predicate.args,row,state.substitution,this.unificationWorkspace);
         const constraints=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
         if(next&&constraints&&fd){
           if(!collectProvenance)yield* continueWith({...state,substitution:next,constraints,fd});
@@ -1108,7 +1123,7 @@ export class FixpointEngine {
       }return;
     }
     for(const tuple of this.candidateTuples(k,projectedArgs,emptySubstitution,relationOverrides?.get(goal))){
-      const next=unifyTuple(projectedArgs,tuple,state.substitution);
+      const next=unifyTuple(projectedArgs,tuple,state.substitution,this.unificationWorkspace);
       const constraints=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
       if(!next||!constraints||!fd)continue;
       if(!collectProvenance){yield* continueWith({...state,substitution:next,constraints,fd});continue;}

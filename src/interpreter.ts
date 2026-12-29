@@ -3,7 +3,139 @@ import { parse } from "./parser.js";
 import { lowerLanguageSyntax } from "./language.js";
 import { emptyFDState, postFDConstraint, propagateFDConstraints, type FiniteDomainState } from "./constraints.js";
 
-export type Substitution = Map<string, Term>;
+export interface Substitution extends Iterable<[string, Term]> {
+  readonly size: number;
+  get(key: string): Term | undefined;
+  has(key: string): boolean;
+  set(key: string, value: Term): this;
+  delete(key: string): boolean;
+  clear(): void;
+  keys(): IterableIterator<string>;
+  values(): IterableIterator<Term>;
+  entries(): IterableIterator<[string, Term]>;
+  forEach(callbackfn: (value: Term, key: string, map: Substitution) => void, thisArg?: unknown): void;
+}
+
+interface VariableSlots {
+  readonly indexes: Map<string, number>;
+  readonly names: string[];
+}
+
+/**
+ * Array-backed branch-local substitutions. Variable names are interned once
+ * into a shared slot table; each branch stores only a compact value array.
+ * This avoids allocating a Map entry for every binding while retaining the
+ * familiar Map-like API used by arithmetic, constraints and foreign calls.
+ */
+export class PackedSubstitution implements Substitution {
+  private boundCount: number;
+  private readonly valuesBySlot: (Term | undefined)[];
+
+  constructor(
+    private readonly slots: VariableSlots = { indexes: new Map(), names: [] },
+    values: (Term | undefined)[] = [],
+    boundCount = 0
+  ) {
+    this.valuesBySlot = values;
+    this.boundCount = boundCount;
+  }
+
+  get size(): number { return this.boundCount; }
+  get [Symbol.toStringTag](): string { return "PackedSubstitution"; }
+
+  has(name: string): boolean {
+    const slot = this.slots.indexes.get(name);
+    return slot !== undefined && this.valuesBySlot[slot] !== undefined;
+  }
+
+  get(name: string): Term | undefined {
+    const slot = this.slots.indexes.get(name);
+    return slot === undefined ? undefined : this.valuesBySlot[slot];
+  }
+
+  set(name: string, value: Term): this {
+    let slot = this.slots.indexes.get(name);
+    if (slot === undefined) {
+      slot = this.slots.names.length;
+      this.slots.indexes.set(name, slot);
+      this.slots.names.push(name);
+    }
+    if (this.valuesBySlot[slot] === undefined) this.boundCount++;
+    this.valuesBySlot[slot] = value;
+    return this;
+  }
+
+  delete(name: string): boolean {
+    const slot = this.slots.indexes.get(name);
+    if (slot === undefined || this.valuesBySlot[slot] === undefined) return false;
+    this.valuesBySlot[slot] = undefined;
+    this.boundCount--;
+    return true;
+  }
+
+  clear(): void {
+    this.valuesBySlot.fill(undefined);
+    this.boundCount = 0;
+  }
+
+  clone(): PackedSubstitution {
+    // The registry is shared across sibling branches; only the dense binding
+    // vector is copied. New variable slots are safely appended by any branch.
+    return new PackedSubstitution(this.slots, this.valuesBySlot.slice(), this.boundCount);
+  }
+
+  *keys(): IterableIterator<string> {
+    for (let slot = 0; slot < this.slots.names.length; slot++)
+      if (this.valuesBySlot[slot] !== undefined) yield this.slots.names[slot]!;
+  }
+
+  *values(): IterableIterator<Term> {
+    for (let slot = 0; slot < this.slots.names.length; slot++) {
+      const value = this.valuesBySlot[slot];
+      if (value !== undefined) yield value;
+    }
+  }
+
+  *entries(): IterableIterator<[string, Term]> {
+    for (let slot = 0; slot < this.slots.names.length; slot++) {
+      const value = this.valuesBySlot[slot];
+      if (value !== undefined) yield [this.slots.names[slot]!, value];
+    }
+  }
+
+  [Symbol.iterator](): IterableIterator<[string, Term]> { return this.entries(); }
+
+  forEach(callbackfn: (value: Term, key: string, map: Substitution) => void, thisArg?: unknown): void {
+    for (const [key, value] of this) callbackfn.call(thisArg, value, key, this);
+  }
+}
+
+export type SubstitutionStorageMode = "map" | "packed";
+export function createSubstitution(mode: SubstitutionStorageMode = "map"): Substitution {
+  return mode === "packed" ? new PackedSubstitution() : new Map<string, Term>();
+}
+export function cloneSubstitution(input: Substitution): Substitution {
+  return input instanceof PackedSubstitution ? input.clone() : new Map(input);
+}
+
+/** Reusable scratch arrays for unification. The workspace is synchronous and
+ * must not be shared by overlapping/re-entrant unification calls. */
+export class UnificationWorkspace {
+  readonly left: Term[] = [];
+  readonly right: Term[] = [];
+  readonly trailNames: string[] = [];
+  readonly trailValues: (Term | undefined)[] = [];
+  readonly trailHadValues: boolean[] = [];
+  busy = false;
+
+  push(left: Term, right: Term): void { this.left.push(left); this.right.push(right); }
+  reset(): void {
+    this.left.length = 0; this.right.length = 0;
+    this.trailNames.length = 0; this.trailValues.length = 0; this.trailHadValues.length = 0;
+    this.busy = false;
+  }
+}
+
 export type Builtin = (args: readonly Term[], substitution: Substitution) => Iterable<Substitution>;
 export interface QueryResult {
   readonly bindings: Readonly<Record<string, Term>>;
@@ -25,35 +157,83 @@ function occurs(name: string, term: Term, substitution: Substitution): boolean {
   if (value.kind === "list") return value.items.some((x) => occurs(name, x, substitution)) || (value.tail ? occurs(name, value.tail, substitution) : false);
   return false;
 }
-export function unify(left: Term, right: Term, input: Substitution): Substitution | null {
-  return unifyPairs([[left,right]],new Map(input));
+export function unify(left: Term, right: Term, input: Substitution, workspace = new UnificationWorkspace()): Substitution | null {
+  const substitution = cloneSubstitution(input);
+  if (workspace.busy) throw new Error("Unification workspace is already in use");
+  workspace.busy = true;
+  workspace.push(left, right);
+  return unifyPending(workspace, substitution);
 }
 
-/** Unify a complete tuple with one branch-local substitution copy. Process
- * argument pairs in the same order as successive calls to unify(). */
-export function unifyTuple(left:readonly Term[],right:readonly Term[],input:Substitution):Substitution|null {
-  if(left.length!==right.length)return null;
-  const pending:[Term,Term][]=[];
-  for(let i=left.length-1;i>=0;i--)pending.push([left[i]!,right[i]!]);
-  return unifyPairs(pending,new Map(input));
+/** Unify a complete tuple with one branch-local substitution copy. */
+export function unifyTuple(left: readonly Term[], right: readonly Term[], input: Substitution,
+    workspace = new UnificationWorkspace()): Substitution | null {
+  if (left.length !== right.length) return null;
+  const substitution = cloneSubstitution(input);
+  if (workspace.busy) throw new Error("Unification workspace is already in use");
+  workspace.busy = true;
+  for (let i = left.length - 1; i >= 0; i--) workspace.push(left[i]!, right[i]!);
+  return unifyPending(workspace, substitution);
 }
 
-function unifyPairs(pending:[Term,Term][],substitution:Substitution):Substitution|null {
-  while (pending.length) {
-    const [a0, b0] = pending.pop()!;
-    const a = dereference(a0, substitution), b = dereference(b0, substitution);
-    if (a.kind === "variable") { if (b.kind === "variable" && a.name === b.name) continue; if (occurs(a.name, b, substitution)) return null; substitution.set(a.name, b); continue; }
-    if (b.kind === "variable") { if (occurs(b.name, a, substitution)) return null; substitution.set(b.name, a); continue; }
-    if (a.kind !== b.kind) return null;
-    if (a.kind === "atom" && b.kind === "atom" && a.value === b.value) continue;
-    if (a.kind === "string" && b.kind === "string" && a.value === b.value) continue;
-    if (a.kind === "number" && b.kind === "number" && a.value === b.value) continue;
-    if (a.kind === "reference" && b.kind === "reference" && a.type === b.type && a.id === b.id) continue;
-    if (a.kind === "compound" && b.kind === "compound" && a.functor === b.functor && a.args.length === b.args.length) { for (let i=0;i<a.args.length;i++) pending.push([a.args[i]!,b.args[i]!]); continue; }
-    if (a.kind === "list" && b.kind === "list" && a.items.length === b.items.length && Boolean(a.tail) === Boolean(b.tail)) { for (let i=0;i<a.items.length;i++) pending.push([a.items[i]!,b.items[i]!]); if (a.tail && b.tail) pending.push([a.tail,b.tail]); continue; }
-    return null;
+/** The hot loop uses parallel reusable stacks rather than allocating a pair
+ * array for every compound/list child. A trail restores branch-local bindings
+ * if any later pair fails, including when the input is a packed substitution. */
+function unifyPending(workspace: UnificationWorkspace, substitution: Substitution): Substitution | null {
+  const trailStart = workspace.trailNames.length;
+  let success = false;
+  try {
+    while (workspace.left.length) {
+      // Pop the parallel stacks directly: returning a tuple here would
+      // allocate one short-lived pair object for every decomposed term.
+      const a0 = workspace.left.pop()!;
+      const b0 = workspace.right.pop()!;
+      const a = dereference(a0, substitution), b = dereference(b0, substitution);
+      if (a.kind === "variable") {
+        if (b.kind === "variable" && a.name === b.name) continue;
+        if (occurs(a.name, b, substitution)) return null;
+        workspace.trailNames.push(a.name);
+        workspace.trailValues.push(substitution.get(a.name));
+        workspace.trailHadValues.push(substitution.has(a.name));
+        substitution.set(a.name, b);
+        continue;
+      }
+      if (b.kind === "variable") {
+        if (occurs(b.name, a, substitution)) return null;
+        workspace.trailNames.push(b.name);
+        workspace.trailValues.push(substitution.get(b.name));
+        workspace.trailHadValues.push(substitution.has(b.name));
+        substitution.set(b.name, a);
+        continue;
+      }
+      if (a.kind !== b.kind) return null;
+      if (a.kind === "atom" && b.kind === "atom" && a.value === b.value) continue;
+      if (a.kind === "string" && b.kind === "string" && a.value === b.value) continue;
+      if (a.kind === "number" && b.kind === "number" && a.value === b.value) continue;
+      if (a.kind === "reference" && b.kind === "reference" && a.type === b.type && a.id === b.id) continue;
+      if (a.kind === "compound" && b.kind === "compound" && a.functor === b.functor && a.args.length === b.args.length) {
+        for (let i = 0; i < a.args.length; i++) workspace.push(a.args[i]!, b.args[i]!);
+        continue;
+      }
+      if (a.kind === "list" && b.kind === "list" && a.items.length === b.items.length && Boolean(a.tail) === Boolean(b.tail)) {
+        for (let i = 0; i < a.items.length; i++) workspace.push(a.items[i]!, b.items[i]!);
+        if (a.tail && b.tail) workspace.push(a.tail, b.tail);
+        continue;
+      }
+      return null;
+    }
+    success = true;
+    return substitution;
+  } finally {
+    if (!success) {
+      for (let i = workspace.trailNames.length - 1; i >= trailStart; i--) {
+        const name = workspace.trailNames[i]!;
+        if (workspace.trailHadValues[i]) substitution.set(name, workspace.trailValues[i]!);
+        else substitution.delete(name);
+      }
+    }
+    workspace.reset();
   }
-  return substitution;
 }
 function freshTerm(term: Term, suffix: string): Term {
   if (term.kind === "variable") return { ...term, name: term.name === "_" ? `_anon${suffix}_${Math.random()}` : `${term.name}#${suffix}` };

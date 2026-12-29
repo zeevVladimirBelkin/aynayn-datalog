@@ -15,6 +15,9 @@ interface InternedTerm {
 export class TermInterner {
   private readonly idsByIdentity = new Map<string, number>();
   private readonly idsByObject = new WeakMap<object, InternedTerm>();
+  // Reverse lookup lets the experimental columnar store retain compact term
+  // IDs instead of one object reference in every relation cell.
+  private readonly termsById: (Term | undefined)[] = [undefined];
   private nextId = 1;
 
   intern(term: Term): number {
@@ -54,9 +57,17 @@ export class TermInterner {
       if (this.nextId > 0xFFFFFFFF) throw new RangeError("Term interner exhausted its Uint32 ID space");
       id = this.nextId++;
       this.idsByIdentity.set(identity, id);
+      this.termsById[id] = term;
     }
     this.idsByObject.set(term, { id, kind: term.kind, ...(scalar !== undefined ? { scalar } : {}), ...(children ? { children } : {}) });
     return id;
+  }
+
+  /** Resolve an engine-local ID. IDs are never reused during this interner's lifetime. */
+  term(id: number): Term {
+    const term = this.termsById[id];
+    if (term === undefined) throw new RangeError("Unknown interned term ID " + id);
+    return term;
   }
 
   get size(): number { return this.idsByIdentity.size; }

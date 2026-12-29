@@ -8,3 +8,8 @@ export * from "./compiler.js";
 export * from "./types.js";
 export * from "./references.js";
 export * from "./weighted-forest.js";
+
+export { ColumnarRelationStore, createRelationRows } from "./relation-store.js";
+export type { RelationRows, RelationStorageMode } from "./relation-store.js";
+export { PackedSubstitution, UnificationWorkspace, createSubstitution, cloneSubstitution } from "./interpreter.js";
+export type { SubstitutionStorageMode } from "./interpreter.js";

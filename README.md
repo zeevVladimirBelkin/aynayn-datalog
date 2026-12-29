@@ -88,3 +88,14 @@ finite log potentials via softmax; these are not automatically calibrated.
 selectWeightedSpans selects nonoverlapping groups by complete coverage,
 connected coverage, score minus split cost, and fewer groups. This generic
 kernel does not depend on any particular linguistic grammar.
+
+
+## Experimental runtime storage modes
+
+`FixpointEngine` accepts `relationStorage: "rows" | "columnar"` and
+`substitutionStorage: "map" | "packed"`. Defaults remain `rows` and `map`.
+The columnar relation backend is currently an equivalence-tested prototype;
+benchmarks show that the current Map-oriented join executor still materializes
+row arrays and makes it slower. Packed substitutions show a modest improvement
+on a synthetic recursive-join workload. See [docs/performance-roadmap.md](docs/performance-roadmap.md)
+for implementation details, measured results and the next optimization gate.
