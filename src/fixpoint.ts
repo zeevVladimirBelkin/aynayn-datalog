@@ -1,7 +1,7 @@
 import { bindingsIdentity, freezeTerm, isTermIdentityStable, termIdentity, type ArithmeticExpression, type Clause, type Goal, type Predicate, type Program, type Term } from "./ast.js";
 import { parse } from "./parser.js";
 import { emptyFDState, postFDConstraint, propagateFDConstraints, type FiniteDomainState } from "./constraints.js";
-import { addDisequalityConstraint, evaluateArithmetic, isGround, propagateDisequalityConstraints, reify, unify, unifyTuple, cloneSubstitution, createSubstitution, UnificationWorkspace, type DisequalityConstraint, type QueryResult, type Substitution, type SubstitutionStorageMode } from "./interpreter.js";
+import { addDisequalityConstraint, evaluateArithmetic, isGround, propagateDisequalityConstraints, reify, unify, unifyTuple, unifyTupleFromIds, cloneSubstitution, createSubstitution, UnificationWorkspace, type DisequalityConstraint, type QueryResult, type Substitution, type SubstitutionStorageMode } from "./interpreter.js";
 import { scoreCandidates, type CandidateEvidence, type CandidateScore } from "./weighted.js";
 import { optimizeWeightedForest, type ForestOptions, type ForestResult } from "./weighted-forest.js";
 import { TermInterner } from "./term-interner.js";
@@ -576,6 +576,13 @@ export class FixpointEngine {
     this.collectingStats=false;
   }
   get lastEvaluationStats():FixpointEvaluationStats{return {...this.stats};}
+  /** Materialize one relation only; useful when callers consume a small subset
+   * of a large engine state (e.g. a rule adapter's output action predicates). */
+  getRelation(predicate:string,arity:number):readonly (readonly Term[])[]{
+    this.ensureEvaluated();
+    const rows=this.relations.get(predicate+"/"+arity);
+    return rows?[...rows.values()]:[];
+  }
   evaluate():ReadonlyMap<string,readonly (readonly Term[])[]>{
     this.ensureEvaluated();
     return new Map([...this.relations].map(([k,rows])=>[k,[...rows.values()]]));
@@ -923,6 +930,15 @@ export class FixpointEngine {
     const constraints=this.groundConstraints(predicate.args,substitution);
     return this.selectRelationIndex(predicateKey,constraints)?.size??relation.size;
   }
+  /** Yield indexed row IDs without asking a columnar relation to materialize tuples. */
+  private *candidateTupleIds(predicateKey:string,args:readonly Term[]):IterableIterator<string>{
+    const relation=this.relations.get(predicateKey);
+    if(!relation)return;
+    const selected=this.selectRelationIndex(predicateKey,this.groundConstraints(args,emptySubstitution));
+    const ids:Iterable<string>=selected??relation.keys();
+    if(this.collectingStats)this.stats.candidateFactsExamined+=selected?.size??relation.size;
+    yield* ids;
+  }
   private *candidateTuples(
     predicateKey:string,
     args:readonly Term[],
@@ -1122,7 +1138,26 @@ export class FixpointEngine {
         if(next&&constraints&&fd)yield* continueWith({...state,substitution:next,constraints,fd});
       }return;
     }
-    for(const tuple of this.candidateTuples(k,projectedArgs,emptySubstitution,relationOverrides?.get(goal))){
+    const overrideRows=relationOverrides?.get(goal);
+    const columnarRelation=!overrideRows&&this.relationStorage==="columnar"?this.relations.get(k):undefined;
+    if(columnarRelation?.selectTermIds){
+      for(const rowId of this.candidateTupleIds(k,projectedArgs)){
+        // Read the column cells by ID and unify directly; no tuple array is
+        // created on the successful or unsuccessful candidate path.
+        const termIds=columnarRelation.selectTermIds?.(rowId);
+        if(!termIds)throw new Error("Columnar relation does not expose term IDs");
+        const next=unifyTupleFromIds(projectedArgs,termIds,this.termInterner,state.substitution,this.unificationWorkspace);
+        const constraints=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
+        if(!next||!constraints||!fd)continue;
+        if(!collectProvenance){yield* continueWith({...state,substitution:next,constraints,fd});continue;}
+        const tuple=columnarRelation.get(rowId)!;
+        const supports=this.proofs.get(k)?.get(rowId);
+        for(const support of supports?.values()??[0n])
+          yield* continueWith({...state,substitution:next,constraints,fd,provenance:state.provenance|support});
+      }
+      return;
+    }
+    for(const tuple of this.candidateTuples(k,projectedArgs,emptySubstitution,overrideRows)){
       const next=unifyTuple(projectedArgs,tuple,state.substitution,this.unificationWorkspace);
       const constraints=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
       if(!next||!constraints||!fd)continue;

@@ -2,6 +2,7 @@ import { bindingsIdentity, termIdentity, type ArithmeticExpression, type Clause,
 import { parse } from "./parser.js";
 import { lowerLanguageSyntax } from "./language.js";
 import { emptyFDState, postFDConstraint, propagateFDConstraints, type FiniteDomainState } from "./constraints.js";
+import { TermInterner } from "./term-interner.js";
 
 export interface Substitution extends Iterable<[string, Term]> {
   readonly size: number;
@@ -173,6 +174,25 @@ export function unifyTuple(left: readonly Term[], right: readonly Term[], input:
   if (workspace.busy) throw new Error("Unification workspace is already in use");
   workspace.busy = true;
   for (let i = left.length - 1; i >= 0; i--) workspace.push(left[i]!, right[i]!);
+  return unifyPending(workspace, substitution);
+}
+
+/**
+ * Unify against a columnar row by resolving each cell ID directly. This avoids
+ * constructing a JavaScript tuple array (and its term references) for every
+ * candidate row. The ID array is read synchronously before this call returns.
+ */
+export interface TermIdAccessor {
+  readonly length: number;
+  termIdAt(position: number): number;
+}
+export function unifyTupleFromIds(left: readonly Term[], rightIds: TermIdAccessor, interner: TermInterner,
+    input: Substitution, workspace = new UnificationWorkspace()): Substitution | null {
+  if (left.length !== rightIds.length) return null;
+  const substitution = cloneSubstitution(input);
+  if (workspace.busy) throw new Error("Unification workspace is already in use");
+  workspace.busy = true;
+  for (let i = left.length - 1; i >= 0; i--) workspace.push(left[i]!, interner.term(rightIds.termIdAt(i)));
   return unifyPending(workspace, substitution);
 }
 

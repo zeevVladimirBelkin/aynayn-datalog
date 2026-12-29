@@ -94,8 +94,10 @@ kernel does not depend on any particular linguistic grammar.
 
 `FixpointEngine` accepts `relationStorage: "rows" | "columnar"` and
 `substitutionStorage: "map" | "packed"`. Defaults remain `rows` and `map`.
-The columnar relation backend is currently an equivalence-tested prototype;
-benchmarks show that the current Map-oriented join executor still materializes
-row arrays and makes it slower. Packed substitutions show a modest improvement
-on a synthetic recursive-join workload. See [docs/performance-roadmap.md](docs/performance-roadmap.md)
-for implementation details, measured results and the next optimization gate.
+The columnar relation backend now has a direct term-ID join path and selective
+relation materialization. It was 17.3% faster on the SHAMS Palestinian/Urban
+holdout, but 40.4% slower on a synthetic recursive-join matrix, so it remains
+opt-in. Packed substitutions were slower on both of those workloads and remain
+experimental. See [docs/performance-roadmap.md](docs/performance-roadmap.md)
+for implementation details, CPU-profile findings, measured results and the
+next optimization gate.

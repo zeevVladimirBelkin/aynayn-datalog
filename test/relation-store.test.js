@@ -31,6 +31,19 @@ test("columnar relation rows preserve Map-like insertion, lookup, iteration and 
   assert.deepEqual([...store], [...reference]);
 });
 
+test("columnar row ID accessor reuses one view and reads the selected row", () => {
+  const store = new ColumnarRelationStore(new TermInterner());
+  store.set("first", [atom("a"), number(1)]);
+  store.set("second", [atom("b"), number(2)]);
+  const first = store.selectTermIds("first");
+  assert.equal(first.length, 2);
+  assert.equal(first.termIdAt(0), store.getTermId("first", 0));
+  const second = store.selectTermIds("second");
+  assert.equal(first, second);
+  assert.equal(second.termIdAt(0), store.getTermId("second", 0));
+  assert.notEqual(first.termIdAt(0), first.termIdAt(1));
+});
+
 test("columnar store keeps compound terms and external reference identity intact", () => {
   const interner = new TermInterner();
   const store = new ColumnarRelationStore(interner);
@@ -64,6 +77,7 @@ test("row and columnar engines produce equivalent recursive closure, negation an
     const engine = new FixpointEngine(parse(source), { relationStorage, substitutionStorage });
     assert.deepEqual([...engine.evaluate()], baselineRows, `${relationStorage}/${substitutionStorage} closure`);
     assert.deepEqual(engine.query("reach(a,Y)"), baselineReach);
+    assert.deepEqual(engine.getRelation("reach", 2), baselineRows.length ? baseline.getRelation("reach", 2) : []);
     assert.deepEqual(engine.query("eligible(X)"), baselineEligible);
     assert.deepEqual(engine.applyChanges(change), expectedUpdate);
     assert.deepEqual([...engine.evaluate()], expectedRowsAfterUpdate);

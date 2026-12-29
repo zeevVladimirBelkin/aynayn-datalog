@@ -23,3 +23,12 @@ test("evaluates stratified negation after lower strata reach their fixpoint", ()
 test("rejects negative recursion cycles", () => {
   assert.throws(() => evaluateFixpoint("p(a) :- not p(a).").evaluate(), /not stratifiable/);
 });
+
+test("getRelation materializes only the requested relation and matches evaluate", async () => {
+  const { FixpointEngine } = await import("../dist/fixpoint.js");
+  const { parse } = await import("../dist/parser.js");
+  const engine = new FixpointEngine(parse("edge(a,b). edge(b,c). reach(X,Y) :- edge(X,Y). reach(X,Y) :- edge(X,Z), reach(Z,Y)."));
+  const selected = engine.getRelation("reach", 2);
+  assert.deepEqual(selected, engine.evaluate().get("reach/2"));
+  assert.equal(engine.getRelation("missing", 1).length, 0);
+});

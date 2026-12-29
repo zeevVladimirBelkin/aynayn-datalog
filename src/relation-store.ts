@@ -6,6 +6,9 @@ import { TermInterner } from "./term-interner.js";
 export interface RelationRows extends Iterable<[string, readonly Term[]]> {
   readonly size: number;
   get(id: string): readonly Term[] | undefined;
+  /** Read one engine-local term ID without materializing a tuple. */
+  getTermId?(id: string, position: number): number | undefined;
+  selectTermIds?(id: string): { readonly length: number; termIdAt(position: number): number };
   has(id: string): boolean;
   keys(): IterableIterator<string>;
   values(): IterableIterator<readonly Term[]>;
@@ -50,6 +53,7 @@ export class ColumnarRelationStore implements RelationRows {
   private activeRows = 0;
   private capacity = 0;
   private arity: number | undefined;
+  private selectedRow = -1;
 
   constructor(private readonly interner: TermInterner, initialCapacity = 16) {
     this.capacity = Math.max(1, initialCapacity);
@@ -62,6 +66,27 @@ export class ColumnarRelationStore implements RelationRows {
   get(id: string): readonly Term[] | undefined {
     const row = this.rowByKey.get(id);
     return row === undefined ? undefined : this.view(row);
+  }
+
+  getTermId(id: string, position: number): number | undefined {
+    const row = this.rowByKey.get(id);
+    if (row === undefined || position < 0 || position >= (this.arity ?? 0)) return undefined;
+    return this.columns[position]![row]!;
+  }
+
+  /** Select a row and expose a reusable, allocation-free ID accessor. */
+  selectTermIds(id: string): this {
+    const row = this.rowByKey.get(id);
+    if (row === undefined) throw new RangeError("Unknown relation row " + id);
+    this.selectedRow = row;
+    return this;
+  }
+
+  get length(): number { return this.arity ?? 0; }
+  termIdAt(position: number): number {
+    if (this.selectedRow < 0 || position < 0 || position >= this.length)
+      throw new RangeError("Columnar row ID accessor is not selected or position is invalid");
+    return this.columns[position]![this.selectedRow]!;
   }
 
   set(id: string, tuple: readonly Term[], termIds?: ArrayLike<number>): this {
