@@ -228,3 +228,42 @@ test("allows explicit tabling of finite pure nondeterministic foreign predicates
   assert.equal(calls,1);
   assert.equal(engine.lastEvaluationStats.memoizationHits,2);
 });
+
+
+test("named relation fields compile to the declared positional relation layout", () => {
+  const source = `
+    :- predicate_fields(attachment, [left_kind, right_kind, result_kind, head_side, role, grammatical_case, weight]).
+    attachment(noun, adjective, phrase, left, modifier, none, 2).
+    match(Left, Role, Weight) :- named(attachment, {role: Role, weight: Weight, left_kind: Left}).
+  `;
+  const ir=compileToIR(source,options);
+  assert.deepEqual(ir.clauses.at(-1).body.map(goal=>goal.predicate.name),["attachment"]);
+  assert.equal(ir.clauses.at(-1).body[0].predicate.args.length,7);
+  const expected=["noun","modifier",2];
+  for(const engine of [new FixpointEngine(ir),new ReferenceInterpreter(ir)]) {
+    assert.deepEqual(engine.query("match(Left, Role, Weight)").map(row=>[row.bindings.Left.value,row.bindings.Role.value,row.bindings.Weight.value]),[expected]);
+    assert.equal(engine.query("named(attachment, {left_kind: noun, role: modifier})").length,1);
+  }
+  assert.throws(()=>compileToIR(source.replace("weight: Weight", "unknown: Weight"),options),/Unknown field unknown/);
+  assert.throws(()=>compileToIR("match(X) :- named(missing, {value: X}).",options),/No predicate_fields declaration/);
+  assert.throws(()=>compileToIR(":- predicate_fields(pair, [left, right]). pair(one).",options),/clause has arity 1/);
+});
+
+test("named finite domains expand to ordinary indexed unary relations", () => {
+  const source=`
+    :- finite_domain(nominal_case, [nominative, accusative, genitive]).
+    observed(nominative). observed(genitive).
+    possible(Case) :- in_domain(Case, nominal_case), observed(Case).
+  `;
+  const ir=compileToIR(source,options);
+  assert.equal(ir.clauses.filter(clause=>clause.head.name==="__domain_nominal_case").length,3);
+  const possibleRule=ir.clauses.find(clause=>clause.head.name==="possible");
+  assert.equal(possibleRule.body[0].predicate.name,"__domain_nominal_case");
+  for(const engine of [new FixpointEngine(ir),new ReferenceInterpreter(ir)]) {
+    assert.deepEqual(engine.query("possible(Case)").map(row=>row.bindings.Case.value).sort(),["genitive","nominative"]);
+    assert.deepEqual(engine.query("in_domain(Case, nominal_case)").map(row=>row.bindings.Case.value).sort(),["accusative","genitive","nominative"]);
+  }
+  assert.throws(()=>compileToIR(":- finite_domain(empty, [])."),/nonempty/);
+  assert.throws(()=>compileToIR(":- finite_domain(values, [same, same])."),/Duplicate value/);
+  assert.throws(()=>compileToIR("bad(X) :- in_domain(X, missing)."),/Unknown finite domain/);
+});

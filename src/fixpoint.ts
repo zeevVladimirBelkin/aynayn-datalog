@@ -1,8 +1,10 @@
-import { bindingsIdentity, termIdentity, tupleIdentity, type ArithmeticExpression, type Clause, type Goal, type Predicate, type Program, type Term } from "./ast.js";
+import { bindingsIdentity, freezeTerm, isTermIdentityStable, termIdentity, type ArithmeticExpression, type Clause, type Goal, type Predicate, type Program, type Term } from "./ast.js";
 import { parse } from "./parser.js";
 import { emptyFDState, postFDConstraint, propagateFDConstraints, type FiniteDomainState } from "./constraints.js";
 import { addDisequalityConstraint, evaluateArithmetic, isGround, propagateDisequalityConstraints, reify, unify, unifyTuple, type DisequalityConstraint, type QueryResult, type Substitution } from "./interpreter.js";
 import { scoreCandidates, type CandidateEvidence, type CandidateScore } from "./weighted.js";
+import { optimizeWeightedForest, type ForestOptions, type ForestResult } from "./weighted-forest.js";
+import { TermInterner } from "./term-interner.js";
 import { readPredicateTypeSignatures, validatePredicateArguments, type PredicateTypeSignatures } from "./types.js";
 import type { ForeignArgumentMode, ForeignPredicate } from "./ffi.js";
 import { lowerLanguageSyntax, readLanguageDeclarations, type FunctionalDependency } from "./language.js";
@@ -91,7 +93,7 @@ function groundConstraints(args:readonly Term[],substitution:Substitution):[numb
   }
   return constraints;
 }
-function matchesConstraints(termKeys:readonly string[],constraints:readonly [number,string][]):boolean{
+function matchesConstraints(termKeys:ArrayLike<number>,constraints:readonly [number,number][]):boolean{
   for(let i=0;i<constraints.length;i++){
     const constraint=constraints[i]!;
     if(termKeys[constraint[0]]!==constraint[1])return false;
@@ -99,8 +101,8 @@ function matchesConstraints(termKeys:readonly string[],constraints:readonly [num
   return true;
 }
 function compositeValueKey(tuple:readonly Term[],positions:readonly number[]):string{return JSON.stringify(positions.map(position=>termKey(tuple[position-1]!)));}
-function compositeValueKeyFromTermKeys(termKeys:readonly string[],positions:readonly number[]):string{return JSON.stringify(positions.map(position=>termKeys[position-1]));}
-function compositeConstraintsKey(constraints:readonly [number,string][],positions:readonly number[]):string{
+function compositeValueKeyFromTermKeys(termKeys:ArrayLike<number>,positions:readonly number[]):string{return JSON.stringify(positions.map(position=>termKeys[position-1]));}
+function compositeConstraintsKey(constraints:readonly [number,number][],positions:readonly number[]):string{
   const byPosition=new Map(constraints);return JSON.stringify(positions.map(position=>byPosition.get(position-1)));
 }
 function collectVariables(goal:Goal, output:Set<string>):void {
@@ -236,12 +238,15 @@ export class FixpointEngine {
   private readonly negationRuleDependencies=new Map<string,Set<number>>();
   private readonly pendingNegationRules=new Set<number>();
   private collectingNegationInvalidations=false;
-  private readonly indexes=new Map<string,Map<number,Map<string,Set<string>>>>();
+  private readonly termInterner=new TermInterner();
+  private readonly termKey=(term:Term):number=>this.termInterner.intern(term);
+  private readonly tupleKey=(terms:readonly Term[]):string=>"tuple:["+terms.map(this.termKey).join(",")+"]";
+  private readonly indexes=new Map<string,Map<number,Map<number,Set<string>>>>();
   // Delta and old snapshots never change within a semi-naive round. Their
   // lazily built position indexes retain snapshot order and can be discarded
   // with the snapshot. Live relation maps are deliberately not cached here.
-  private readonly snapshotIndexes=new WeakMap<RelationRows,Map<number,Map<string,readonly (readonly Term[])[]>>>();
-  private readonly snapshotTermKeys=new WeakMap<readonly Term[],readonly string[]>();
+  private readonly snapshotIndexes=new WeakMap<RelationRows,Map<number,Map<number,readonly (readonly Term[])[]>>>();
+  private readonly tupleTermIds=new WeakMap<readonly Term[],Uint32Array>();
   private readonly compositeIndexes=new Map<string,Map<string,Map<string,Set<string>>>>();
   private readonly declaredIndexes:ReadonlyMap<string,readonly (readonly number[])[]>;
   private readonly functionalDependencies:ReadonlyMap<string,readonly FunctionalDependency[]>;
@@ -303,7 +308,7 @@ export class FixpointEngine {
       const predicate=fact.predicate+"/"+fact.args.length;
       for(const dependency of this.functionalDependencies.get(predicate)??[]){
         const fdKey=dependency.determinant.join(",")+"->"+dependency.dependent.join(","),states=stagedDependencies.get(predicate)??new Map<string,Map<string,string>>(),values=states.get(fdKey)??new Map<string,string>();
-        const determinant=compositeValueKey(fact.args,dependency.determinant),dependent=compositeValueKey(fact.args,dependency.dependent),previous=values.get(determinant);
+        const determinant=this.compositeValueKey(fact.args,dependency.determinant),dependent=this.compositeValueKey(fact.args,dependency.dependent),previous=values.get(determinant);
         if(previous!==undefined&&previous!==dependent)throw new Error("Functional dependency violation for "+predicate+" ("+fdKey+")");
         values.set(determinant,dependent);states.set(fdKey,values);stagedDependencies.set(predicate,states);
       }
@@ -311,7 +316,7 @@ export class FixpointEngine {
     let inserted=0,retracted=0;
     const insertedFacts:FactUpdate[]=[],removedSources:string[]=[];
     for(const fact of changes.delete??[]){
-      const relation=fact.predicate+"/"+fact.args.length,id=tupleIdentity(fact.args);
+      const relation=fact.predicate+"/"+fact.args.length,id=this.tupleKey(fact.args);
       const rows=this.baseFacts.get(relation);
       if(rows?.delete(id)){
         retracted++;removedSources.push("input:"+relation+":"+id);
@@ -319,7 +324,7 @@ export class FixpointEngine {
       }
     }
     for(const fact of changes.insert??[]){
-      const relation=fact.predicate+"/"+fact.args.length,id=tupleIdentity(fact.args);
+      const relation=fact.predicate+"/"+fact.args.length,id=this.tupleKey(fact.args);
       const rows=this.baseFacts.get(relation)??new Map<string,readonly Term[]>();
       if(rows.has(id))continue;
       rows.set(id,fact.args);this.baseFacts.set(relation,rows);inserted++;insertedFacts.push(fact);
@@ -328,7 +333,7 @@ export class FixpointEngine {
     if((inserted>0||retracted>0)&&!this.evaluated){
       if(retracted>0)this.rebuildFromBaseFacts();
       else for(const fact of insertedFacts){
-        const relation=fact.predicate+"/"+fact.args.length,id=tupleIdentity(fact.args);
+        const relation=fact.predicate+"/"+fact.args.length,id=this.tupleKey(fact.args);
         this.addFact(fact.args,relation,["input:"+relation+":"+id],id);
       }
       this.ensureEvaluated();
@@ -351,7 +356,7 @@ export class FixpointEngine {
         if(removedSources.length)this.retractProvenanceSources(removedSources);
         let delta=new Map<string,Map<string,readonly Term[]>>();
         for(const fact of insertedFacts){
-          const relation=fact.predicate+"/"+fact.args.length,id=tupleIdentity(fact.args);
+          const relation=fact.predicate+"/"+fact.args.length,id=this.tupleKey(fact.args);
           if(this.addFact(fact.args,relation,["input:"+relation+":"+id],id)){
             const rows=delta.get(relation)??new Map<string,readonly Term[]>();rows.set(id,fact.args);delta.set(relation,rows);
           }
@@ -373,7 +378,7 @@ export class FixpointEngine {
     if(insertedFacts.length){
       const delta=new Map<string,Map<string,readonly Term[]>>();
       for(const fact of insertedFacts){
-        const relation=fact.predicate+"/"+fact.args.length,id=tupleIdentity(fact.args);
+        const relation=fact.predicate+"/"+fact.args.length,id=this.tupleKey(fact.args);
         if(this.addFact(fact.args,relation,["input:"+relation+":"+id],id)){
           const rows=delta.get(relation)??new Map<string,readonly Term[]>();
           rows.set(id,fact.args);delta.set(relation,rows);
@@ -434,7 +439,7 @@ export class FixpointEngine {
       const token="absence:"+groundedGoalIdentity(goal,new Map());
       for(const ruleIndex of this.negationRuleDependencies.get(token)??[])this.pendingNegationRules.add(ruleIndex);
     }
-    const relationIndexes=this.indexes.get(predicate),termKeys=tuple.map(termKey);
+    const relationIndexes=this.indexes.get(predicate),termKeys=this.rowTermIds(tuple);
     tuple.forEach((_term,position)=>{
       const valueKey=termKeys[position]!,positionIndex=relationIndexes?.get(position),ids=positionIndex?.get(valueKey);
       ids?.delete(tupleId);
@@ -454,7 +459,7 @@ export class FixpointEngine {
     const dependencies=this.functionalDependencies.get(predicate);if(!dependencies?.length)return;
     const states=new Map<string,Map<string,string>>();
     for(const tuple of this.relations.get(predicate)?.values()??[]){
-      const termKeys=tuple.map(termKey);
+      const termKeys=this.rowTermIds(tuple);
       for(const dependency of dependencies){
         const fdKey=dependency.determinant.join(",")+"->"+dependency.dependent.join(","),values=states.get(fdKey)??new Map<string,string>();
         values.set(compositeValueKeyFromTermKeys(termKeys,dependency.determinant),compositeValueKeyFromTermKeys(termKeys,dependency.dependent));states.set(fdKey,values);
@@ -463,7 +468,7 @@ export class FixpointEngine {
     if(states.size)this.functionalDependencyValues.set(predicate,states);else this.functionalDependencyValues.delete(predicate);
   }
   private rememberBaseFact(relation:string,tuple:readonly Term[]):string{
-    const rows=this.baseFacts.get(relation)??new Map<string,readonly Term[]>(),id=tupleIdentity(tuple);
+    const rows=this.baseFacts.get(relation)??new Map<string,readonly Term[]>(),id=this.tupleKey(tuple);
     rows.set(id,tuple);this.baseFacts.set(relation,rows);return id;
   }
   private rebuildFromBaseFacts():void{
@@ -659,11 +664,14 @@ export class FixpointEngine {
       const tuple=evaluator
         ? (this.stats.compiledHeadEvaluations++,evaluator(proof.substitution,reify))
         : rule.head.args.map((x)=>reify(x,proof.substitution));
+      // Standard rule heads are freshly reified and engine-owned. Freeze them
+      // once so their packed term-ID row can be safely reused by all snapshots.
+      if(!evaluator){tuple.forEach(freezeTerm);Object.freeze(tuple);}
       if(tuple.some((x)=>!isGround(x,emptySubstitution)))throw new Error("Rule "+key(rule.head)+" produced a non-ground head tuple");
       if(this.addFact(tuple,key(rule.head),proof.provenance)){
         this.stats.newFactsOrProofs++;
         if(deltaTarget){
-          const predicate=key(rule.head),id=tupleIdentity(tuple);
+          const predicate=key(rule.head),id=this.tupleKey(tuple);
           const rows=deltaTarget.get(predicate)??new Map<string,readonly Term[]>();
           rows.set(id,tuple);deltaTarget.set(predicate,rows);
         }
@@ -673,7 +681,7 @@ export class FixpointEngine {
   query(goalSource:string):QueryResult[]{
     const results=this.queryProofResults(goalSource,false),seen=new Set<string>(),unique:QueryResult[]=[];
     for(const result of results){
-      const id=bindingsIdentity(result.bindings)+"|"+JSON.stringify((result.constraints??[]).map(([left,right])=>[termKey(left),termKey(right)]));
+      const id=bindingsIdentity(result.bindings)+"|"+JSON.stringify((result.constraints??[]).map(([left,right])=>[termIdentity(left),termIdentity(right)]));
       if(!seen.has(id)){seen.add(id);unique.push({bindings:result.bindings,...(result.constraints?{constraints:result.constraints}:{}),...(result.finiteDomains?{finiteDomains:result.finiteDomains}:{})});}
     }
     return unique;
@@ -684,7 +692,8 @@ export class FixpointEngine {
   }
   private queryProofResults(goalSource:string,includeProvenance:boolean):QueryProofResult[]{
     this.ensureEvaluated();
-    const goals=parse(`query_result :- ${goalSource}.`).clauses[0]!.body;
+    const parsedQuery=parse(`query_result :- ${goalSource}.`);
+    const goals=lowerLanguageSyntax({...parsedQuery,directives:this.program.directives}).clauses[0]!.body;
     const variables=new Set<string>();for(const goal of goals)collectVariables(goal,variables);
     const results:QueryProofResult[]=[],seen=new Set<string>();
     for(const proof of this.solveProofGoals(goals,{substitution:new Map(),provenance:0n},0,undefined,undefined,undefined,includeProvenance)){
@@ -692,12 +701,21 @@ export class FixpointEngine {
       for(const name of variables){const value=reify({kind:"variable",name},proof.substitution);if(value.kind!=="variable"||value.name!==name)bindings[name]=value;}
       const provenance=includeProvenance?this.materializeProvenance(proof.provenance):[];
       const constraints=(proof.constraints??[]).map(([left,right])=>[reify(left,proof.substitution),reify(right,proof.substitution)] as const);
-      const constraintId=constraints.map(([left,right])=>[termKey(left),termKey(right)]);
+      const constraintId=constraints.map(([left,right])=>[termIdentity(left),termIdentity(right)]);
       const finiteDomains=Object.fromEntries(proof.fd?.domains??[]);
       const id=bindingsIdentity(bindings)+"|"+JSON.stringify(constraintId)+"|"+JSON.stringify(finiteDomains)+"|"+JSON.stringify(provenance);
       if(!seen.has(id)){seen.add(id);results.push({bindings,...(constraints.length?{constraints}:{}),...(Object.keys(finiteDomains).length?{finiteDomains}:{}),provenance});}
     }
     return results;
+  }
+  /** Joint max-plus inference over a finite forest derived by this fixpoint. */
+  optimizeForest(options:ForestOptions):ForestResult{
+    this.ensureEvaluated();
+    const rows=new Map<string,readonly (readonly Term[])[]>();
+    for(const name of [options.seeds,options.joins,options.thresholdJoins]){
+      if(name)rows.set(name,[...(this.relations.get(name)?.values()??[])]);
+    }
+    return optimizeWeightedForest(rows,options);
   }
   rankCandidates(options:WeightedQueryOptions):WeightedCandidateResult[]{
     if(!this.trackProvenance)throw new Error("Weighted ranking requires provenance");
@@ -708,12 +726,12 @@ export class FixpointEngine {
     const candidateTerms=new Map<string,Term>();
     for(const tuple of candidates.values()){
       if(tuple.length!==1)throw new Error("Candidate relation "+options.candidates+" must have arity 1");
-      candidateTerms.set(termKey(tuple[0]!),tuple[0]!);
+      candidateTerms.set(termIdentity(tuple[0]!),tuple[0]!);
     }
     const evidenceByCandidate=new Map<string,CandidateEvidence["evidence"][number][]>();
     for(const [tupleId,tuple] of evidenceRows){
       if(tuple.length!==7&&tuple.length!==8&&tuple.length!==9&&tuple.length!==10)throw new Error("Evidence relation "+options.evidence+" must have arity 7, 8, 9 or 10: candidate, id, feature, weight, value, reliability, provenance, optional correlation group, coefficient and pairwise correlations");
-      const candidateId=termKey(tuple[0]!);
+      const candidateId=termIdentity(tuple[0]!);
       if(!candidateTerms.has(candidateId))throw new Error("Evidence references unknown candidate "+candidateId);
       const explicit=provenanceTerm(tuple[6]!);
       const derivations=this.proofs.get(options.evidence)?.get(tupleId);
@@ -744,14 +762,14 @@ export class FixpointEngine {
     }    const priors=new Map<string,number>();
     if(options.prior)for(const tuple of this.relations.get(options.prior)?.values()??[]){
       if(tuple.length!==2)throw new Error("Prior relation "+options.prior+" must have arity 2");
-      const id=termKey(tuple[0]!);if(!candidateTerms.has(id))throw new Error("Prior references unknown candidate "+id);
+      const id=termIdentity(tuple[0]!);if(!candidateTerms.has(id))throw new Error("Prior references unknown candidate "+id);
       if(priors.has(id))throw new Error("Multiple priors supplied for candidate "+id);
       priors.set(id,numberTerm(tuple[1]!,"Candidate prior"));
     }
     const allowed=new Map<string,boolean>();
     if(options.allowed)for(const tuple of this.relations.get(options.allowed)?.values()??[]){
       if(tuple.length!==2)throw new Error("Allowed relation "+options.allowed+" must have arity 2");
-      const id=termKey(tuple[0]!);if(!candidateTerms.has(id))throw new Error("Constraint references unknown candidate "+id);
+      const id=termIdentity(tuple[0]!);if(!candidateTerms.has(id))throw new Error("Constraint references unknown candidate "+id);
       allowed.set(id,boolTerm(tuple[1]!,"Candidate constraint"));
     }
     const inputs:CandidateEvidence[]=[...candidateTerms].map(([id])=>({
@@ -760,12 +778,18 @@ export class FixpointEngine {
     }));
     return scoreCandidates(inputs).map((score)=>({...score,term:candidateTerms.get(score.candidate)!}));
   }
+  private compositeValueKey(tuple:readonly Term[],positions:readonly number[]):string{return JSON.stringify(positions.map(position=>this.termKey(tuple[position-1]!)));}
+  private groundConstraints(args:readonly Term[],substitution:Substitution):[number,number][]{
+    const constraints:[number,number][]=[];
+    for(let position=0;position<args.length;position++){const value=substitution.size?reify(args[position]!,substitution):args[position]!;if(isGround(value,emptySubstitution))constraints.push([position,this.termInterner.lookup(value)??0]);}
+    return constraints;
+  }
   private addFact(tuple:readonly Term[],predicateKey:string,provenance:readonly string[]|bigint,knownTupleId?:string):boolean{
     if(tuple.some((term)=>!isGround(term,emptySubstitution)))throw new Error("Facts and derived relation tuples must be ground");
     validatePredicateArguments(this.predicateTypes,predicateKey,tuple);
     // Compute recursive term identities once. The tuple ID and all indexes/FD
     // keys are projections of this one array; avoid walking compound terms again.
-    const termKeys=tuple.map(termKey),id=knownTupleId??("tuple:["+termKeys.join(",")+"]");
+    const termKeys=this.rowTermIds(tuple),id=knownTupleId??("tuple:["+termKeys.join(",")+"]");
     const rows=this.relations.get(predicateKey)??new Map<string,readonly Term[]>();
     const tupleAdded=!rows.has(id);
     if(tupleAdded){
@@ -776,9 +800,9 @@ export class FixpointEngine {
       }
       if(this.factCount>=this.maxFacts)throw new Error("Maximum derived fact count exceeded");
       rows.set(id,tuple);this.relations.set(predicateKey,rows);this.factCount++;
-      const relationIndexes=this.indexes.get(predicateKey)??new Map<number,Map<string,Set<string>>>();
+      const relationIndexes=this.indexes.get(predicateKey)??new Map<number,Map<number,Set<string>>>();
       tuple.forEach((term,position)=>{
-        const positionIndex=relationIndexes.get(position)??new Map<string,Set<string>>();
+        const positionIndex=relationIndexes.get(position)??new Map<number,Set<string>>();
         const valueKey=termKeys[position]!,ids=positionIndex.get(valueKey)??new Set<string>();
         ids.add(id);positionIndex.set(valueKey,ids);relationIndexes.set(position,positionIndex);
       });
@@ -804,7 +828,7 @@ export class FixpointEngine {
     const factProofs:Map<bigint,bigint>=relationProofs.get(id)??new Map();
     if(tupleAdded&&this.absenceWatchers.size){
       const separator=predicateKey.lastIndexOf("/"),predicateName=predicateKey.slice(0,separator);
-      this.invalidateAbsence("absence:call:"+JSON.stringify(predicateName)+"("+termKeys.join(",")+")");
+      this.invalidateAbsence("absence:call:"+JSON.stringify(predicateName)+"("+tuple.map(termIdentity).join(",")+")");
     }
     const provenanceMask=typeof provenance==="bigint"?provenance:this.extendProvenance(0n,provenance);
     const proofId=provenanceMask;
@@ -822,12 +846,14 @@ export class FixpointEngine {
       return mode!=="in"&&mode!=="inout"||isGround(argument,substitution);
     });
   }
-  private rowTermKeys(tuple:readonly Term[]):readonly string[]{
-    let keys=this.snapshotTermKeys.get(tuple);
-    if(!keys){keys=tuple.map(termKey);this.snapshotTermKeys.set(tuple,keys);}
-    return keys;
+  private rowTermIds(tuple:readonly Term[]):Uint32Array{
+    const cacheable=Object.isFrozen(tuple)&&tuple.every(isTermIdentityStable);
+    if(cacheable){const cached=this.tupleTermIds.get(tuple);if(cached)return cached;}
+    const ids=Uint32Array.from(tuple,term=>this.termKey(term));
+    if(cacheable)this.tupleTermIds.set(tuple,ids);
+    return ids;
   }
-  private snapshotCandidates(rows:RelationRows,constraints:readonly [number,string][]):readonly (readonly Term[])[]|undefined{
+  private snapshotCandidates(rows:RelationRows,constraints:readonly [number,number][]):readonly (readonly Term[])[]|undefined{
     // For tiny snapshots scanning is cheaper than allocating an index.
     if(rows.size<8||!constraints.length)return undefined;
     let indexes=this.snapshotIndexes.get(rows);
@@ -836,9 +862,9 @@ export class FixpointEngine {
     for(const [position,id] of constraints){
       let index=indexes.get(position);
       if(!index){
-        const buckets=new Map<string,(readonly Term[])[]>();
+        const buckets=new Map<number,(readonly Term[])[]>();
         for(const tuple of rows.values()){
-          const value=this.rowTermKeys(tuple)[position]!;
+          const value=this.rowTermIds(tuple)[position]!;
           let bucket=buckets.get(value);
           if(!bucket){bucket=[];buckets.set(value,bucket);}
           bucket.push(tuple);
@@ -851,7 +877,7 @@ export class FixpointEngine {
     }
     return selected;
   }
-  private selectRelationIndex(predicateKey:string,constraints:readonly [number,string][]):ReadonlySet<string>|undefined{
+  private selectRelationIndex(predicateKey:string,constraints:readonly [number,number][]):ReadonlySet<string>|undefined{
     const relationIndexes=this.indexes.get(predicateKey);
     let selected:ReadonlySet<string>|undefined;
     for(const [position,id] of constraints){
@@ -871,16 +897,16 @@ export class FixpointEngine {
     const relation=this.relations.get(predicateKey);
     if(sourceRows){
       if(!sourceRows.size)return 0;
-      const constraints=groundConstraints(predicate.args,substitution);
+      const constraints=this.groundConstraints(predicate.args,substitution);
       if(!constraints.length)return sourceRows.size;
       const indexed=sourceRows!==relation?this.snapshotCandidates(sourceRows,constraints):undefined;
       if(indexed&&constraints.length===1)return indexed.length;
       let count=0;
-      for(const tuple of indexed??sourceRows.values())if(matchesConstraints(this.rowTermKeys(tuple),constraints))count++;
+      for(const tuple of indexed??sourceRows.values())if(matchesConstraints(this.rowTermIds(tuple),constraints))count++;
       return count;
     }
     if(!relation)return 0;
-    const constraints=groundConstraints(predicate.args,substitution);
+    const constraints=this.groundConstraints(predicate.args,substitution);
     return this.selectRelationIndex(predicateKey,constraints)?.size??relation.size;
   }
   private *candidateTuples(
@@ -892,16 +918,16 @@ export class FixpointEngine {
     const relation=this.relations.get(predicateKey);
     if(sourceRows){
       if(!sourceRows.size)return;
-      const constraints=groundConstraints(args,substitution);
+      const constraints=this.groundConstraints(args,substitution);
       const indexed=sourceRows!==relation?this.snapshotCandidates(sourceRows,constraints):undefined;
       for(const tuple of indexed??sourceRows.values()){
         if(this.collectingStats)this.stats.candidateFactsExamined++;
-        if(!constraints.length||(indexed&&constraints.length===1)||matchesConstraints(this.rowTermKeys(tuple),constraints))yield tuple;
+        if(!constraints.length||(indexed&&constraints.length===1)||matchesConstraints(this.rowTermIds(tuple),constraints))yield tuple;
       }
       return;
     }
     if(!relation)return;
-    const selected=this.selectRelationIndex(predicateKey,groundConstraints(args,substitution));
+    const selected=this.selectRelationIndex(predicateKey,this.groundConstraints(args,substitution));
     const ids:Iterable<string>=selected??relation.keys();
     if(this.collectingStats)this.stats.candidateFactsExamined+=selected?.size??relation.size;
     for(const id of ids){const tuple=relation.get(id);if(tuple)yield tuple;}
@@ -1044,7 +1070,7 @@ export class FixpointEngine {
         memoArgs=resolvedArgs.map((arg,index)=>modes[index]==="out"
           ? {kind:"variable" as const,name:"__memo_"+index}
           : arg);
-        memoKey=k+"|"+JSON.stringify(resolvedArgs.map((arg,index)=>modes[index]==="out"?null:termKey(arg)));
+        memoKey=k+"|"+JSON.stringify(resolvedArgs.map((arg,index)=>modes[index]==="out"?null:termIdentity(arg)));
       }
       let rows=memoKey?this.foreignPredicateMemo.get(memoKey):undefined;
       if(rows)this.stats.memoizationHits++;
@@ -1066,7 +1092,7 @@ export class FixpointEngine {
         if(next&&constraints&&fd){
           if(!collectProvenance)yield* continueWith({...state,substitution:next,constraints,fd});
           else {
-            const source="ffi:"+k+":"+tupleIdentity(row);
+            const source="ffi:"+k+":"+this.tupleKey(row);
             yield* continueWith({...state,substitution:next,constraints,fd,provenance:this.extendProvenance(state.provenance,[source])});
           }
         }
@@ -1086,7 +1112,7 @@ export class FixpointEngine {
       const constraints=next&&propagateDisequalityConstraints(state.constraints??emptyDisequalities,next),fd=next&&constraints&&propagateFDConstraints(state.fd??emptyFDState,next);
       if(!next||!constraints||!fd)continue;
       if(!collectProvenance){yield* continueWith({...state,substitution:next,constraints,fd});continue;}
-      const tupleId=tupleIdentity(tuple),supports=this.proofs.get(k)?.get(tupleId);
+      const tupleId=this.tupleKey(tuple),supports=this.proofs.get(k)?.get(tupleId);
       for(const support of supports?.values()??[0n]){
         yield* continueWith({...state,substitution:next,constraints,fd,provenance:state.provenance|support});
       }

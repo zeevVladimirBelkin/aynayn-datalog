@@ -1,4 +1,4 @@
-﻿import type { ArithmeticExpression, Clause, Goal, Predicate, Program, SourceLocation, Term } from "./ast.js";
+﻿import { freezeTerm, type ArithmeticExpression, type Clause, type Goal, type Predicate, type Program, type SourceLocation, type Term } from "./ast.js";
 interface Token { kind: "atom" | "variable" | "number" | "string" | "symbol" | "eof"; value: string; offset: number; line: number; column: number }
 export class ParseError extends Error {
   constructor(message: string, readonly location: SourceLocation) { super(`${message} at ${location.line}:${location.column}`); this.name = "ParseError"; }
@@ -138,4 +138,25 @@ export class Parser {
   private advance(): void { this.current = this.lexer.next(); }
   private location(): SourceLocation { return { offset: this.current.offset, line: this.current.line, column: this.current.column, ...(this.sourceFile ? { file: this.sourceFile } : {}) }; }
 }
-export function parse(source: string, sourceFile?: string): Program { return new Parser().parse(source, sourceFile); }
+function freezeExpression(expression:ArithmeticExpression):void {
+  if(expression.kind==="call"){expression.args.forEach(freezeTerm);Object.freeze(expression.args);}
+  else if(expression.kind==="binary"){freezeExpression(expression.left);freezeExpression(expression.right);}
+  else if(expression.kind==="unary")freezeExpression(expression.operand);
+  Object.freeze(expression);
+}
+function freezeGoal(goal:Goal):void {
+  if(goal.kind==="call"){goal.predicate.args.forEach(freezeTerm);Object.freeze(goal.predicate.args);Object.freeze(goal.predicate);}
+  else if(goal.kind==="not")freezeGoal(goal.goal);
+  else if(goal.kind==="unify"||goal.kind==="compare"){freezeTerm(goal.left);freezeTerm(goal.right);}
+  else {freezeTerm(goal.target);freezeExpression(goal.expression);}
+  Object.freeze(goal);
+}
+export function parse(source: string, sourceFile?: string): Program {
+  const program=new Parser().parse(source,sourceFile);
+  for(const clause of program.clauses){
+    clause.head.args.forEach(freezeTerm);Object.freeze(clause.head.args);Object.freeze(clause.head);
+    clause.body.forEach(freezeGoal);Object.freeze(clause.body);Object.freeze(clause);
+  }
+  for(const directive of program.directives){directive.args.forEach(freezeTerm);Object.freeze(directive.args);Object.freeze(directive);}
+  Object.freeze(program.clauses);Object.freeze(program.directives);return Object.freeze(program);
+}

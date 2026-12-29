@@ -41,16 +41,31 @@ export function getExternalValue<T extends object = object>(term: Term, expected
   return term.value as T;
 }
 
+const immutableTerms = new WeakSet<object>();
+export function freezeTerm(term:Term):void {
+  if(term.kind==="compound"){term.args.forEach(freezeTerm);Object.freeze(term.args);}
+  else if(term.kind==="list"){term.items.forEach(freezeTerm);Object.freeze(term.items);if(term.tail)freezeTerm(term.tail);}
+  Object.freeze(term);immutableTerms.add(term);
+}
+export function isTermIdentityStable(term:Term):boolean {
+  return immutableTerms.has(term)||(term.kind==="reference"&&Object.isFrozen(term));
+}
+const frozenTermIdentities = new WeakMap<object,string>();
 export function termIdentity(term: Term): string {
+  const cacheable=isTermIdentityStable(term);
+  if(cacheable){const cached=frozenTermIdentities.get(term);if(cached!==undefined)return cached;}
+  let identity:string;
   switch (term.kind) {
-    case "variable": return "var:" + JSON.stringify(term.name);
-    case "atom": return "atom:" + JSON.stringify(term.value);
-    case "string": return "string:" + JSON.stringify(term.value);
-    case "number": return "number:" + (Object.is(term.value, -0) ? "-0" : String(term.value));
-    case "reference": return "ref:" + JSON.stringify(term.type) + ":" + JSON.stringify(term.id);
-    case "compound": return "compound:" + JSON.stringify(term.functor) + "(" + term.args.map(termIdentity).join(",") + ")";
-    case "list": return "list:[" + term.items.map(termIdentity).join(",") + "]" + (term.tail ? "|" + termIdentity(term.tail) : "");
+    case "variable": identity="var:" + JSON.stringify(term.name);break;
+    case "atom": identity="atom:" + JSON.stringify(term.value);break;
+    case "string": identity="string:" + JSON.stringify(term.value);break;
+    case "number": identity="number:" + (Object.is(term.value, -0) ? "-0" : String(term.value));break;
+    case "reference": identity="ref:" + JSON.stringify(term.type) + ":" + JSON.stringify(term.id);break;
+    case "compound": identity="compound:" + JSON.stringify(term.functor) + "(" + term.args.map(termIdentity).join(",") + ")";break;
+    case "list": identity="list:[" + term.items.map(termIdentity).join(",") + "]" + (term.tail ? "|" + termIdentity(term.tail) : "");break;
   }
+  if(cacheable)frozenTermIdentities.set(term,identity);
+  return identity;
 }
 export function tupleIdentity(terms: readonly Term[]): string {
   return "tuple:[" + terms.map(termIdentity).join(",") + "]";

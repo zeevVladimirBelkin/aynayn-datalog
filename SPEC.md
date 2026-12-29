@@ -63,6 +63,11 @@ The compiler supports four source-level constructs that lower to ordinary Datalo
 **Sequence patterns.** `sequence(Start, [Item1, Item2, ...])` is a compile-time macro for character/token relations: it expands to `token(Position, Item)` and `next(Position, NextPosition)` goals for each adjacent item. The first argument is the starting position; each list item is matched against the corresponding token value. `_` is treated as an independent wildcard at each position. At least one item is required. The expansion happens before safety analysis, stratification, and code generation, so the runtime executes ordinary indexed relation joins.
 
 
+**Named relation fields.** `:- predicate_fields(Name, [field, ...]).` declares the positional field order of a local relation. `named(Name, {field: Value, ...})` is a positive-call macro: supplied fields are placed in the declared positions and omitted fields become fresh variables. Unknown and duplicate fields are rejected; if local clauses for the relation exist, their arity must match the declaration. The macro expands before safety analysis and join planning to an ordinary relation call, so it adds no runtime dispatch or tuple representation. It is intended for wide relations where positional calls are difficult to review.
+
+**Reusable finite domains.** `:- finite_domain(Name, [Value, ...]).` declares a nonempty set of distinct ground scalar values (atoms, strings or numbers). `in_domain(Value, Name)` expands at compile time to a generated unary relation `__domain_Name(Value)` backed by one fact per domain value. It therefore participates in ordinary relation indexes, mode planning, recursion and both interpreters; it is not the numeric CLP(FD) constraint `in/2`. Generated relation names are reserved and conflicting user relations are rejected. Domain names are compile-time identifiers; unknown names and malformed domains are errors.
+
+
 **Constructive disequality constraints.** `dif(Left, Right)` posts a structural disequality constraint. If the terms are already identical under the current substitution, the branch fails. If they cannot unify, the constraint is already satisfied. If they could still become equal, the pair is retained and rechecked after every subsequent binding; a binding that makes the terms identical rejects that branch, while a binding that makes them non-unifiable discharges the constraint. This works recursively for atoms, strings, numbers, compounds, lists and opaque references. Unlike `\=`, `dif/2` is safe to call before its arguments are ground. It is a built-in constraint, not a relation or dependency edge, and forms a join-planner barrier: preceding positive goals may bind its variables, but calls are not reordered across it. Both the reference interpreter and fixpoint engine implement the same semantics. Query results expose any still-residual pairs in the optional `constraints` field. **Finite-domain and arithmetic constraints.** `in(Variable, [Integer, ...])` restricts an integer variable to a finite, non-empty set of safe integers (maximum 4096 values per declared domain). The arithmetic relations `fd_eq/2`, `fd_neq/2`, `fd_lt/2`, `fd_le/2`, `fd_gt/2`, and `fd_ge/2` post binary constraints. `fd_add/3`, `fd_sub/3`, and `fd_mul/3` post the relations `A+B=C`, `A-B=C`, and `A*B=C`. These relations propagate supported values between finite domains and also check fully ground numeric operands. `all_different([X, ...])` posts pairwise disequalities and applies singleton and Hall-set filtering; Hall subsets are exhaustively checked for scopes of up to 12 variables. `labeling([X, ...])` explicitly enumerates the remaining finite-domain assignments, propagating after each binding. It fails if a listed variable has no finite domain. Constraint propagation iterates until no domain changes or the branch fails. Both interpreters implement the same semantics, and residual domains are returned in the optional `finiteDomains` query-result field. These facilities provide a deliberately bounded CLP(FD)-style subset: there are no unbounded integer domains, reified constraints, arbitrary nonlinear expressions, global optimization/search heuristics, or a general-purpose solver. `dif/2` remains the structural disequality constraint for non-numeric terms.
 
 ## 4. Foreign-function interface
@@ -414,3 +419,62 @@ Snapshot indexes are weakly keyed and scoped to each engine. They require
 additional transient memory; the small-slice threshold is a runtime
 heuristic, not a language feature. Candidate-fact statistics count candidate
 rows visited or selected for iteration, not planner estimates or index construction.
+
+## Packed weighted forests and span sequences
+
+The compiler lowers span_sequence(S,E,[p(X),q(Y)]) into p(S,M,X),
+q(M,E,Y), with a fresh M. The explicit form span_sequence([S,M,E],
+[p(X),q(Y)]) exposes the intermediate endpoint. The nonempty list contains
+positive ordinary calls with the first two span arguments omitted. This
+compile-time construct is not a separately evaluated predicate, general
+DCG or a runtime parser. It retains the ordinary join planner and indexes.
+
+After relational deduction, FixpointEngine.optimizeForest accepts predicate
+keys seeds (arity 3), joins (arity 5), optional thresholdJoins (arity 6)
+and a positive maxCandidates limit. The corresponding relation rows are:
+
+    seed(Node, Weight, Tag)
+    join(Parent, Left, Right, Weight, Tag)
+    gated_join(Parent, Left, Right, Weight, Tag, MinimumChildSum)
+
+Names are application-selected; nodes and tags are ground terms, weights and
+thresholds are finite numbers. All edges must form an acyclic graph.
+Max-plus scores add each edge weight and child scores, with optional
+threshold on the sum of child scores. No output score is reinserted into
+recursive rules. Output contains interned node IDs, tagged edges, best
+scores, bounded best proofs, limit statistics, and maxMarginals(rootIDs)
+for the best score of a root proof containing each node. The ordinary
+outside pass is exact within this graph regardless of top-K pruning;
+thresholds use constrained reoptimization. probabilities(scores) normalizes
+finite log potentials via softmax; these are not automatically calibrated.
+selectWeightedSpans selects nonoverlapping groups by complete coverage,
+connected coverage, score minus split cost, and fewer groups. This generic
+kernel does not depend on any particular linguistic grammar.
+
+
+## 10. Immutable terms and identity memoization
+
+The parser returns immutable program, clause, goal, predicate and term structures. Argument/item arrays are frozen as well as their containing terms. `termIdentity()` memoizes the structural key of frozen terms in a `WeakMap`; mutable terms supplied through the public AST API are always recomputed, so mutating an application-created term cannot leave a stale key. External references remain opaque and are keyed by nominal type and stable ID, not by the host object contents. This optimization targets repeated recursive term-key construction in hash indexes, unification, relational-call memoization and provenance. Callers constructing ASTs manually are not required to freeze their terms; they simply do not receive this memoization until they provide frozen structures.
+
+
+## 11. Term identity performance notes
+
+A warmed microbenchmark on Node.js 26.14 compared the previous recursive structural-key calculation with `termIdentity()` on one deeply nested immutable parsed term. Across seven runs of 500,000 repeated lookups, median time was 448.5 ms for recursive reconstruction and 9.0 ms for the memoized path (about 50x for this repeated-object workload). This is an isolated upper bound, not an end-to-end analyzer speedup. A separate CPU profile of the experimental Arabic analyzer still showed `termIdentity` among the largest hot functions (4,409 of 15,308 sampled ticks, 28.8%); many runtime-created terms are mutable or freshly reified and therefore intentionally bypass the cache. The next performance step should be stable numeric term interning and compact tuple storage, not broad caching of mutable objects.
+
+
+## 12. Engine-local numeric term interning
+
+Each `FixpointEngine` owns a `TermInterner`. Structurally equal terms receive the same positive integer ID for that engine's lifetime, including when represented by different JS objects. Atoms, strings, variables, numbers (with `-0` distinct from `0`), references, compounds and lists have distinct canonical identities. Compound and list identities are composed from child IDs, not recursively serialized child terms. The engine uses numeric term IDs for positional indexes, ground lookup constraints, snapshot indexes and functional-dependency projections. Tuple map keys are compact sequences of these IDs. Public query bindings, weighted-candidate identifiers and provenance formats retain their existing representations.
+
+The interner uses a `WeakMap` for object-local entries and a per-engine canonical identity map. Parser-frozen terms and immutable external-reference wrappers can return their object-local ID directly. For mutable terms, the interner recursively recomputes child IDs and compares the current shape/scalar values with the previous entry before reusing its ID. This detects nested mutation, including a mutable child inside a compound whose parent is frozen. Read-only lookup constraints use `lookup()` rather than `intern()`: an unseen query term receives no ID and is not retained in the engine's canonical map. The canonical identity map is therefore bounded by distinct structural terms admitted from stored facts/derived rows and becomes collectible with that engine; there is no process-global term table. IDs are positive 32-bit integers; exhaustion is rejected rather than silently wrapping.
+
+For engine-owned, deeply immutable relation rows, the fixpoint engine caches their term-ID columns as `Uint32Array` sidecars. Mutable application-supplied rows are not cached this way. The row representation remains object-backed for unification and public query results; the typed sidecar is a compact lookup representation and a migration seam toward a columnar/packed relation store, not yet a full replacement of row objects.
+
+### Initial analyzer measurements
+
+The experimental Arabic analyzer was benchmarked with the actual dictionary after switching its fixpoint indexes to numeric term IDs. The unvocalized five-word case (55 chart items, 84 derivations, 20,981 candidate rows examined) measured 70.3 ms, compared with 84.4 ms in the immediately preceding string-keyed run. The ten-word ambiguous case (79 items, 106 derivations, 33,170 rows examined) measured 77.8 ms, compared with 91.4 ms in the immediately preceding run. These single-run measurements suggest roughly 15?17% lower latency on the two heavier cases; small cases vary more with runtime noise. The profile still places proof search, unification and dereferencing ahead of index-key generation, so subsequent optimization should target tuple/unification allocation and proof-state representation rather than adding more string-key caches.
+
+
+### Packed row-ID sidecars
+
+A follow-up step stores cached term-ID rows for immutable facts/derived tuples in `Uint32Array` rather than JS number arrays. It is intentionally limited to engine-owned immutable rows; mutable external tuples are re-keyed and never receive a stale sidecar. Snapshot indexes, positional indexes and constraint matching read the same numeric IDs. This is groundwork for columnar relation storage; no separate end-to-end latency claim is made for the typed-array sidecar alone.

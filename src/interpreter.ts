@@ -1,5 +1,6 @@
 import { bindingsIdentity, termIdentity, type ArithmeticExpression, type Clause, type Goal, type Predicate, type Program, type Term } from "./ast.js";
 import { parse } from "./parser.js";
+import { lowerLanguageSyntax } from "./language.js";
 import { emptyFDState, postFDConstraint, propagateFDConstraints, type FiniteDomainState } from "./constraints.js";
 
 export type Substitution = Map<string, Term>;
@@ -161,14 +162,17 @@ export class ReferenceInterpreter {
   private readonly maxDepth: number;
   private readonly maxSolutions: number;
   private readonly foreignFunctions: ReadonlyMap<string, (...args: unknown[]) => unknown>;
-  constructor(private readonly program: Program, options: InterpreterOptions = {}) {
+  private readonly program: Program;
+  constructor(program: Program, options: InterpreterOptions = {}) {
+    this.program=lowerLanguageSyntax(program);
     this.maxDepth=options.maxDepth ?? 256; this.maxSolutions=options.maxSolutions ?? 10000; this.foreignFunctions=options.foreignFunctions ?? new Map();
-    for (const clause of program.clauses) { const key=this.key(clause.head); const list=this.index.get(key) ?? []; list.push(clause); this.index.set(key,list); }
+    for (const clause of this.program.clauses) { const key=this.key(clause.head); const list=this.index.get(key) ?? []; list.push(clause); this.index.set(key,list); }
     this.installBuiltins();
   }
   registerBuiltin(name: string, arity: number, fn: Builtin): void { this.builtins.set(`${name}/${arity}`,fn); }
   query(goalSource: string): QueryResult[] {
-    const queryProgram=parse(`query_result :- ${goalSource}.`);
+    const parsedQuery=parse(`query_result :- ${goalSource}.`);
+    const queryProgram=lowerLanguageSyntax({...parsedQuery,directives:this.program.directives});
     const goals=queryProgram.clauses[0]!.body;
     const variables=new Set<string>();
     const visit=(t:Term)=>{ if(t.kind==="variable" && t.name!=="_") variables.add(t.name); else if(t.kind==="compound") t.args.forEach(visit); else if(t.kind==="list") {t.items.forEach(visit); if(t.tail) visit(t.tail);} };

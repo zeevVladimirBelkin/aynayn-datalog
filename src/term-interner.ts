@@ -1,0 +1,80 @@
+import { isTermIdentityStable, type Term } from "./ast.js";
+
+interface InternedTerm {
+  readonly id: number;
+  readonly kind: Term["kind"];
+  readonly scalar?: string;
+  readonly children?: readonly number[];
+}
+
+/** Engine-local structural interning. Numeric IDs are stable for the lifetime
+ * of this interner and structurally equal terms receive the same ID. Mutable
+ * objects are checked using recursively interned child IDs, so nested edits
+ * cannot leave a stale cache entry. No recursive JSON/string serialization is
+ * needed on the hot path. */
+export class TermInterner {
+  private readonly idsByIdentity = new Map<string, number>();
+  private readonly idsByObject = new WeakMap<object, InternedTerm>();
+  private nextId = 1;
+
+  intern(term: Term): number {
+    return this.resolve(term, true)!;
+  }
+
+  /** Find an existing ID without admitting query-only terms into the table. */
+  lookup(term: Term): number | undefined {
+    return this.resolve(term, false);
+  }
+
+  private resolve(term: Term, create: boolean): number | undefined {
+    if (isTermIdentityStable(term)) {
+      const cached = this.idsByObject.get(term);
+      if (cached !== undefined) return cached.id;
+    }
+
+    let scalar: string | undefined;
+    let children: number[] | undefined;
+    switch (term.kind) {
+      case "variable": scalar = term.name; break;
+      case "atom": case "string": scalar = term.value; break;
+      case "number": scalar = Object.is(term.value, -0) ? "-0" : String(term.value); break;
+      case "reference": scalar = JSON.stringify([term.type, term.id]); break;
+      case "compound": scalar = term.functor; children = term.args.map(child => this.resolve(child, create)).filter((id): id is number => id !== undefined); if (children.length !== term.args.length) return undefined; break;
+      case "list": children = term.items.map(child => this.resolve(child, create)).filter((id): id is number => id !== undefined); if (children.length !== term.items.length) return undefined; if (term.tail) { const tailId = this.resolve(term.tail, create); if (tailId === undefined) return undefined; children.push(tailId); } break;
+    }
+
+    const previous = this.idsByObject.get(term);
+    if (previous && previous.kind === term.kind && previous.scalar === scalar && sameIds(previous.children, children))
+      return previous.id;
+
+    const identity = canonicalIdentity(term.kind, scalar, children, term.kind === "list" && term.tail !== undefined);
+    let id = this.idsByIdentity.get(identity);
+    if (id === undefined) {
+      if (!create) return undefined;
+      if (this.nextId > 0xFFFFFFFF) throw new RangeError("Term interner exhausted its Uint32 ID space");
+      id = this.nextId++;
+      this.idsByIdentity.set(identity, id);
+    }
+    this.idsByObject.set(term, { id, kind: term.kind, ...(scalar !== undefined ? { scalar } : {}), ...(children ? { children } : {}) });
+    return id;
+  }
+
+  get size(): number { return this.idsByIdentity.size; }
+}
+
+function sameIds(left: readonly number[] | undefined, right: readonly number[] | undefined): boolean {
+  if (left === right) return true;
+  if (!left || !right || left.length !== right.length) return false;
+  for (let i = 0; i < left.length; i++) if (left[i] !== right[i]) return false;
+  return true;
+}
+
+function canonicalIdentity(kind: Term["kind"], scalar: string | undefined, children: readonly number[] | undefined, hasTail: boolean): string {
+  if (kind === "compound") return "c:" + JSON.stringify(scalar) + ":" + (children ?? []).join(",");
+  if (kind === "list") return "l:" + (hasTail ? 1 : 0) + ":" + (children ?? []).join(",");
+  if (kind === "number") return "n:" + scalar;
+  if (kind === "variable") return "v:" + JSON.stringify(scalar);
+  if (kind === "atom") return "a:" + JSON.stringify(scalar);
+  if (kind === "string") return "s:" + JSON.stringify(scalar);
+  return "r:" + scalar;
+}

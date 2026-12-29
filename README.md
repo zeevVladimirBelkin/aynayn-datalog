@@ -48,9 +48,43 @@ See [SPEC.md](SPEC.md) for the evolving language and runtime specification.
 - A bounded CLP(FD)-style layer provides `in/2`, arithmetic relations (`fd_eq/2`, comparisons, `fd_add/3`, `fd_sub/3`, `fd_mul/3`), `all_different/1` with Hall-set filtering, fixpoint propagation and explicit `labeling/1` enumeration. Residual domains are returned by queries.
 - Derived Datalog relations are tabled by bottom-up fixpoint materialization. Foreign predicates explicitly declared `pure` are memoized per engine using their ground input arguments, with bounded storage and invalidation on fact updates; hit/miss/row counters are exposed in evaluation stats.
 - `sequence/2` compiles character sequences into indexed `token/2` and `next/2` joins.
+- `predicate_fields/2` declares readable field names for positional relations; `named/2` compiles partial named-field calls into the declared argument order with fresh variables for omitted fields.
+- `finite_domain/2` declares reusable scalar domains; `in_domain/2` compiles to an ordinary unary relation, preserving normal indexing and join planning.
+- Parsed terms are immutable. Structural identities of frozen terms are memoized. Each fixpoint engine also interns terms to compact numeric IDs; positional indexes and composite keys use those IDs instead of repeatedly carrying recursive structural strings. Immutable relation rows cache their ID columns in `Uint32Array` sidecars. Mutable terms are checked recursively before reusing an object-local ID, and read-only lookups never admit unknown query terms into the interner.
 
 ## License
 
 The Datalog engine and its runtime are licensed under the Mozilla Public License 2.0. See [LICENSE](LICENSE).
 
 The [Urban Palestinian integration example](examples/urban-palestinian/README.md) is separate from the distributed runtime package. Its AynAyn source files retain their CPAL-1.0 notices; the adapted Maknuune lexical subset remains CC BY-SA 4.0 with attribution in [facts/README.md](examples/urban-palestinian/facts/README.md). Those files are not relicensed by the engine's MPL-2.0 license.
+
+## Packed weighted forests and span sequences
+
+The compiler lowers span_sequence(S,E,[p(X),q(Y)]) into p(S,M,X),
+q(M,E,Y), with a fresh M. The explicit form span_sequence([S,M,E],
+[p(X),q(Y)]) exposes the intermediate endpoint. The nonempty list contains
+positive ordinary calls with the first two span arguments omitted. This
+compile-time construct is not a separately evaluated predicate, general
+DCG or a runtime parser. It retains the ordinary join planner and indexes.
+
+After relational deduction, FixpointEngine.optimizeForest accepts predicate
+keys seeds (arity 3), joins (arity 5), optional thresholdJoins (arity 6)
+and a positive maxCandidates limit. The corresponding relation rows are:
+
+    seed(Node, Weight, Tag)
+    join(Parent, Left, Right, Weight, Tag)
+    gated_join(Parent, Left, Right, Weight, Tag, MinimumChildSum)
+
+Names are application-selected; nodes and tags are ground terms, weights and
+thresholds are finite numbers. All edges must form an acyclic graph.
+Max-plus scores add each edge weight and child scores, with optional
+threshold on the sum of child scores. No output score is reinserted into
+recursive rules. Output contains interned node IDs, tagged edges, best
+scores, bounded best proofs, limit statistics, and maxMarginals(rootIDs)
+for the best score of a root proof containing each node. The ordinary
+outside pass is exact within this graph regardless of top-K pruning;
+thresholds use constrained reoptimization. probabilities(scores) normalizes
+finite log potentials via softmax; these are not automatically calibrated.
+selectWeightedSpans selects nonoverlapping groups by complete coverage,
+connected coverage, score minus split cost, and fewer groups. This generic
+kernel does not depend on any particular linguistic grammar.
