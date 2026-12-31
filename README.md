@@ -35,7 +35,16 @@ npm test
 npm run build
 ~~~
 
-File-based compilation uses compileFileToIR(path). The directive consult('relative/path.pl') or consult('facts.json') is expanded at compile time only. JSON objects map predicate names to arrays: scalar entries create unary facts and array entries create multi-argument facts. Strings, finite numbers, booleans, null, and nested arrays are supported as values. The in-memory compileToIR(source) API intentionally does not resolve file directives.
+File-based compilation uses compileFileToIR(path). The directive consult('relative/path.pl') or consult('facts.json') is expanded at compile time only. JSON objects map predicate names to arrays: scalar entries create unary facts and array entries create multi-argument facts. Strings, finite numbers, booleans, null, and nested arrays are supported as values. For a predicate whose facts contain numbers or symbolic atoms, use { "numbersOrAtoms": [1, 2, "unknown"] }; numbers remain numeric terms and strings in this form become Datalog atoms. Array entries represent multi-argument facts (e.g. [["yes", "no"], ["no", "yes"]]). The ordinary array form retains its existing interpretation, where strings are Datalog strings. In either form, individual terms can explicitly override the default: {"atom":"unknown"} is an atom and {"string":"unknown"} is a string. These objects must contain exactly one key and a string value; they also work inside multi-argument rows. The in-memory compileToIR(source) API intentionally does not resolve file directives.
+
+~~~json
+{
+  "person_value1": {"numbersOrAtoms": [1, 2, 3, {"string": "unknown"}]},
+  "person_value2": [1, 2, 3, {"atom": "unknown"}]
+}
+~~~
+
+Here person_value1("unknown") contains a string and person_value2(unknown) contains an atom.
 
 See [SPEC.md](SPEC.md) for the evolving language and runtime specification.
 

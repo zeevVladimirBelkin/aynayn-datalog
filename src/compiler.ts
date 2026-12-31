@@ -15,9 +15,18 @@ export interface ProgramIR {
 export interface CompileOptions { readonly foreignModules?: Readonly<Record<string,string>>; readonly runtimeModule?: string }
 export class CompileError extends Error { constructor(message:string){super(message);this.name="CompileError";} }
 
-function jsonTerm(value:unknown, file:string, predicate:string):Term {
-  if(typeof value==="string")return {kind:"string",value};
+function jsonTerm(value:unknown, file:string, predicate:string, atomStrings=false):Term {
+  // Explicit one-key terms override the predicate-wide default string interpretation.
+  if(value!==null&&typeof value==="object"&&!Array.isArray(value)){
+    const entries=Object.entries(value);
+    const [kind,termValue]=entries[0]??[];
+    if(entries.length===1&&(kind==="atom"||kind==="string")&&typeof termValue==="string")
+      return {kind,value:termValue};
+    throw new CompileError("Invalid explicit JSON term for predicate "+predicate+" in "+file+": expected an object with exactly one atom or string key and a string value");
+  }
+  if(typeof value==="string")return {kind:atomStrings?"atom":"string",value};
   if(typeof value==="number"&&Number.isFinite(value))return {kind:"number",value};
+  if(atomStrings)throw new CompileError("numbersOrAtoms for "+predicate+" in "+file+" accepts only finite numbers and strings or explicit atom/string terms");
   if(typeof value==="boolean")return {kind:"atom",value:String(value)};
   if(value===null)return {kind:"atom",value:"null"};
   if(Array.isArray(value))return {kind:"list",items:value.map((item)=>jsonTerm(item,file,predicate))};
@@ -31,11 +40,22 @@ function jsonFacts(source:string,file:string):Program {
   const clauses:Program["clauses"][number][]=[];
   for(const [name,entries] of Object.entries(data as Record<string,unknown>)){
     if(!/^[a-z][A-Za-z0-9_]*$/.test(name))throw new CompileError("Invalid predicate name "+JSON.stringify(name)+" in "+file);
-    if(!Array.isArray(entries))throw new CompileError("JSON facts for "+name+" in "+file+" must be an array");
+    let values:unknown[];
+    let atomStrings=false;
+    if(Array.isArray(entries)) values=entries;
+    else if(entries!==null&&typeof entries==="object"&&!Array.isArray(entries)){
+      const declaration=entries as Record<string,unknown>;
+      if(Object.keys(declaration).length!==1||!Object.hasOwn(declaration,"numbersOrAtoms")||!Array.isArray(declaration.numbersOrAtoms))
+        throw new CompileError("JSON facts for "+name+" in "+file+" must be an array or an object containing only a numbersOrAtoms array");
+      values=declaration.numbersOrAtoms;
+      atomStrings=true;
+    } else throw new CompileError("JSON facts for "+name+" in "+file+" must be an array or a numbersOrAtoms declaration");
     const marker=source.indexOf(JSON.stringify(name)), prefix=marker<0?"":source.slice(0,marker);
     const line=(prefix.match(/\n/g)?.length??0)+1, lastNewline=prefix.lastIndexOf("\n"), column=marker<0?1:marker-lastNewline;
-    for(const entry of entries){
-      const args=Array.isArray(entry)?entry.map((item)=>jsonTerm(item,file,name)):[jsonTerm(entry,file,name)];
+    for(const entry of values){
+      // A row is a multi-argument fact in either JSON declaration form.
+      const convert=(value:unknown):Term=>jsonTerm(value,file,name,atomStrings);
+      const args=Array.isArray(entry)?entry.map(convert):[convert(entry)];
       clauses.push({head:{name,args},body:[],source:{offset:Math.max(0,marker),line,column,file}});
     }
   }

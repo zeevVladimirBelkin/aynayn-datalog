@@ -15,6 +15,14 @@ test("compileFileToIR expands nested consult directives and JSON facts", async (
       explicit_monophthong_stem:["???","???","???"],
       vowel_quality:[["???","e"],["???","o"]],
       numeric_fact:[7],
+      legacy_string_fact:["unknown"],
+      person_value:{numbersOrAtoms:[1,2,3,"unknown"]},
+      category_mapping:{numbersOrAtoms:[[1,"unknown"],["yes","no"]]},
+      person_value1:{numbersOrAtoms:[1,2,3,{string:"unknown"},"yes",{atom:"no"}]},
+      person_value2:[1,2,3,{atom:"unknown"},"yes",{string:"no"}],
+      explicit_rows:{numbersOrAtoms:[[1,{string:"unknown"}],[{atom:"yes"},"no"]]},
+      legacy_rows:[[1,{atom:"unknown"}],["yes",{string:"no"}]],
+      explicit_list:[[[{atom:"unknown"},{string:"unknown"}]]],
       boolean_fact:[true]
     }),"utf8");
     await writeFile(join(dir,"rules","vowels.pl"),
@@ -31,7 +39,44 @@ test("compileFileToIR expands nested consult directives and JSON facts", async (
     assert.equal(engine.query('main_word("???")').length,1);
     assert.equal(engine.query('has_quality("???")').length,1);
     assert.equal(engine.query("numeric_fact(7)").length,1);
+    assert.equal(engine.query('legacy_string_fact("unknown")').length,1);
+    assert.equal(engine.query("legacy_string_fact(unknown)").length,0);
+    assert.equal(engine.query("person_value(unknown)").length,1);
+    assert.equal(engine.query("person_value(3)").length,1);
+    assert.equal(engine.query("category_mapping(1,unknown)").length,1);
+    assert.equal(engine.query("category_mapping(yes,no)").length,1);
+    assert.equal(engine.query('category_mapping(1,"unknown")').length,0);
+    assert.equal(engine.query('person_value("unknown")').length,0);
     assert.equal(engine.query("boolean_fact(true)").length,1);
+    for(const [query,count] of [
+      ['person_value1("unknown")',1],["person_value1(unknown)",0],
+      ["person_value1(yes)",1],['person_value1("yes")',0],["person_value1(no)",1],
+      ["person_value2(unknown)",1],['person_value2("unknown")',0],
+      ['person_value2("yes")',1],["person_value2(yes)",0],['person_value2("no")',1],
+      ["person_value1(3)",1],["person_value2(3)",1],
+      ['explicit_rows(1,"unknown")',1],["explicit_rows(1,unknown)",0],["explicit_rows(yes,no)",1],
+      ["legacy_rows(1,unknown)",1],['legacy_rows(1,"unknown")',0],['legacy_rows("yes","no")',1],
+      ['explicit_list([unknown,"unknown"])',1]
+    ]) assert.equal(engine.query(query).length,count,query);
+  } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
+test("numbersOrAtoms rejects values outside its declared domain", async () => {
+  const dir=await mkdtemp(join(tmpdir(),"aynayn-datalog-json-types-"));
+  try {
+    const file=join(dir,"facts.json");
+    await writeFile(file,JSON.stringify({person_value:{numbersOrAtoms:[1,true]}}),"utf8");
+    await assert.rejects(()=>loadProgramFile(file),/numbersOrAtoms.*only finite numbers and strings/);
+    await writeFile(file,JSON.stringify({person_value:{numbersOrAtoms:[[1,true]]}}),"utf8");
+    await assert.rejects(()=>loadProgramFile(file),/numbersOrAtoms.*only finite numbers and strings/);
+    await writeFile(file,JSON.stringify({person_value:{numbersOrAtoms:[1],extra:[]}}),"utf8");
+    await assert.rejects(()=>loadProgramFile(file),/numbersOrAtoms array/);
+    for(const bad of [{atom:1},{string:null},{atom:"x",string:"x"},{atom:"x",extra:1},{other:"x"},{}]){
+      for(const values of [[bad],{numbersOrAtoms:[bad]},{numbersOrAtoms:[[1,bad]]}]){
+        await writeFile(file,JSON.stringify({person_value:values}),"utf8");
+        await assert.rejects(()=>loadProgramFile(file),/Invalid explicit JSON term.*person_value/);
+      }
+    }
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
 
