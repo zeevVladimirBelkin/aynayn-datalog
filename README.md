@@ -35,7 +35,7 @@ npm test
 npm run build
 ~~~
 
-File-based compilation uses compileFileToIR(path). The directive consult('relative/path.pl') or consult('facts.json') is expanded at compile time only. JSON objects map predicate names to arrays: scalar entries create unary facts and array entries create multi-argument facts. Strings, finite numbers, booleans, null, and nested arrays are supported as values. For a predicate whose facts contain numbers or symbolic atoms, use { "numbersOrAtoms": [1, 2, "unknown"] }; numbers remain numeric terms and strings in this form become Datalog atoms. Array entries represent multi-argument facts (e.g. [["yes", "no"], ["no", "yes"]]). The ordinary array form retains its existing interpretation, where strings are Datalog strings. In either form, individual terms can explicitly override the default: {"atom":"unknown"} is an atom and {"string":"unknown"} is a string. These objects must contain exactly one key and a string value; they also work inside multi-argument rows. The in-memory compileToIR(source) API intentionally does not resolve file directives.
+File-based compilation uses compileFileToIR(path). The directives consult('relative/path.pl') and consult('facts.json') load static source and facts at compile time. `consult(Path, configurable)` and `consult(Path, mode_dependent)` resolve to static facts in production (the default) and to replaceable JSON relations in training; `consult(Path, dynamic)` always keeps a JSON inventory external. Training IR records each dynamic relation's schema and path in `dynamicConsults`. A `const/2` declaration in a configurable inventory exposes named numeric weights: production substitutes them into arithmetic expressions, while training reads the current value from the dynamic `const/2` relation. JSON objects map predicate names to arrays: scalar entries create unary facts and array entries create multi-argument facts. Strings, finite numbers, booleans, null, and nested arrays are supported as values. For a predicate whose facts contain numbers or symbolic atoms, use { "numbersOrAtoms": [1, 2, "unknown"] }; numbers remain numeric terms and strings in this form become Datalog atoms. Array entries represent multi-argument facts (e.g. [["yes", "no"], ["no", "yes"]]). The ordinary array form retains its existing interpretation, where strings are Datalog strings. In either form, individual terms can explicitly override the default: {"atom":"unknown"} is an atom and {"string":"unknown"} is a string. These objects must contain exactly one key and a string value; they also work inside multi-argument rows. The in-memory compileToIR(source) API intentionally does not resolve file directives.
 
 ~~~json
 {
@@ -110,3 +110,34 @@ opt-in. Packed substitutions were slower on both of those workloads and remain
 experimental. See [docs/performance-roadmap.md](docs/performance-roadmap.md)
 for implementation details, CPU-profile findings, measured results and the
 next optimization gate.
+
+
+## Compile-time term expansion
+
+The compiler exposes an ordered `TermExpansionRegistry`, analogous to Prolog's `term_expansion/2`. Host applications can register JavaScript AST expanders and pass the registry to `compileToIR()` or `compileFileToIR()`:
+
+```ts
+import { TermExpansionRegistry, compileFileToIR } from "@aynayn/datalog/compiler";
+
+const macros = new TermExpansionRegistry().register("declare-pair", term => {
+  if (term.kind !== "clause" || term.clause.head.name !== "legacy_score") return undefined;
+  return ["score", "score_alias"].map(name => ({
+    kind: "clause" as const,
+    clause: { ...term.clause, head: { name, args: term.clause.head.args } }
+  }));
+});
+const ir = await compileFileToIR("grammar.pl", { termExpansions: macros });
+```
+
+Declarative source macros can be loaded from `.pl` files using `:- consult("macros/score.pl", macros).`. A macro library contains only `term_expansion(Pattern, Replacement).` facts. Patterns match clause heads; replacements are one predicate head or a list of predicate heads. Pattern variables are structurally substituted, `_` is a wildcard, and each generated clause retains the original body and source location:
+
+```prolog
+% macros/score.pl
+term_expansion(legacy_score(X), [score(X), score_alias(X)]).
+
+% grammar.pl
+:- consult("macros/score.pl", macros).
+legacy_score(Token) :- candidate(Token), reliable(Token).
+```
+
+The source macro mode is compile-time only. Macro libraries cannot contain directives or executable rule bodies and cannot generate new consult dependencies. `compileToIR()` remains filesystem-free; source macro libraries are loaded by `compileFileToIR()`. Expanders run in registration order and repeat until stable, with default limits of 32 rounds and 10,000 terms. Cycles, invalid outputs, unbound replacement variables, and limit violations are compile errors.

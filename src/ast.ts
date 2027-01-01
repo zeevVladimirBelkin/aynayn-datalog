@@ -87,5 +87,7 @@ export type ArithmeticExpression =
   | { readonly kind: "binary"; readonly operator: "+" | "-" | "*" | "/"; readonly left: ArithmeticExpression; readonly right: ArithmeticExpression }
   | { readonly kind: "unary"; readonly operator: "+" | "-"; readonly operand: ArithmeticExpression };
 export interface Clause { readonly head: Predicate; readonly body: readonly Goal[]; readonly source: SourceLocation }
-export interface Program { readonly clauses: readonly Clause[]; readonly directives: readonly Predicate[] }
+export interface DynamicConsult { readonly constantNames?: readonly string[]; readonly path: string; readonly relations: readonly { readonly key: string; readonly arity: number; readonly argumentTypes: readonly string[] }[] }
+export interface Program { readonly clauses: readonly Clause[]; readonly directives: readonly Predicate[]; readonly dynamicConsults?: readonly DynamicConsult[]; readonly directiveSources?: readonly SourceLocation[]; readonly termExpansionMacros?: readonly TermExpansionMacro[] }
+export interface TermExpansionMacro { readonly pattern: Term; readonly replacements: readonly Term[]; readonly source: SourceLocation; readonly name: string }
 export interface SourceLocation { readonly offset: number; readonly line: number; readonly column: number; readonly file?: string }

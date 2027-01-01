@@ -93,3 +93,54 @@ test("consult is rejected by the in-memory compiler API", async () => {
   const { compileToIR }=await import("../dist/compiler.js");
   assert.throws(()=>compileToIR(":- consult('facts.json')."),/compileFileToIR/);
 });
+
+
+test("configurable JSON consult is static in production and replaceable in training", async () => {
+  const dir=await mkdtemp(join(tmpdir(),"aynayn-datalog-configurable-"));
+  try {
+    await mkdir(join(dir,"facts"));
+    await writeFile(join(dir,"facts","weights.json"),JSON.stringify({
+      const:{numbersOrAtoms:[["attachment_penalty",-1.75],["agreement_bonus",2]]},
+      learned_weight:[["obj",-0.5]]
+    }),"utf8");
+    await writeFile(join(dir,"grammar.pl"),[
+      ':- consult("facts/weights.json", configurable).',
+      'seed(obj).',
+      'score(Name, Score) :- seed(Name), Score is attachment_penalty + agreement_bonus.'
+    ].join("\n"),"utf8");
+    const production=await compileFileToIR(join(dir,"grammar.pl"));
+    assert.equal(production.dynamicConsults.length,0);
+    assert.equal(production.clauses.some(clause=>clause.head.name==="const"),false);
+    assert.equal(new FixpointEngine(production).query("score(obj,0.25)").length,1);
+    const training=await compileFileToIR(join(dir,"grammar.pl"),{buildMode:"training"});
+    assert.equal(training.dynamicConsults.length,1);
+    assert.equal(training.dynamicConsults[0].path,"facts/weights.json");
+    assert.deepEqual(training.dynamicConsults[0].constantNames,["attachment_penalty","agreement_bonus"]);
+    assert.equal(training.clauses.some(clause=>clause.head.name==="const"),false);
+    const scoreRule=training.clauses.find(clause=>clause.head.name==="score");
+    assert.ok(scoreRule.body.some(goal=>goal.kind==="call"&&goal.predicate.name==="const"));
+    assert.ok(scoreRule.body.some(goal=>goal.kind==="is"&&goal.expression.kind==="binary"));
+  } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
+test("mode_dependent is an alias for configurable and dynamic facts cannot shadow static relations", async () => {
+  const dir=await mkdtemp(join(tmpdir(),"aynayn-datalog-mode-dependent-"));
+  try {
+    await writeFile(join(dir,"facts.json"),JSON.stringify({entry:["dynamic"],const:{numbersOrAtoms:[["scale",3]]}}),"utf8");
+    await writeFile(join(dir,"grammar.pl"),' :- consult("facts.json", mode_dependent).\nstatic_entry(fixed).\nvalue(X) :- X is scale * 2.',"utf8");
+    const production=await compileFileToIR(join(dir,"grammar.pl"));
+    const training=await compileFileToIR(join(dir,"grammar.pl"),{buildMode:"training"});
+    assert.equal(production.dynamicConsults.length,0);
+    assert.equal(training.dynamicConsults.length,1);
+    await writeFile(join(dir,"facts.json"),JSON.stringify({static_entry:["collision"]}),"utf8");
+    await assert.rejects(()=>compileFileToIR(join(dir,"grammar.pl"),{buildMode:"training"}),/conflicts with a statically loaded predicate/);
+  } finally { await rm(dir,{recursive:true,force:true}); }
+});
+
+test("bare arithmetic symbols resolve declared compile-time constants", async () => {
+  const {compileToIR}=await import("../dist/compiler.js");
+  const ir=compileToIR("const(scale, 2.5). seed(item). value(X, Y) :- seed(X), Y is scale * 4.");
+  assert.equal(ir.clauses.some(clause=>clause.head.name==="const"),false);
+  const rule=ir.clauses.find(clause=>clause.head.name==="value");
+  assert.deepEqual(rule.body[1].expression,{kind:"binary",operator:"*",left:{kind:"number",value:2.5},right:{kind:"number",value:4}});
+});

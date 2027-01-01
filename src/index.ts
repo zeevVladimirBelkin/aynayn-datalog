@@ -14,3 +14,4 @@ export type { RelationRows, RelationStorageMode } from "./relation-store.js";
 export { PackedSubstitution, UnificationWorkspace, createSubstitution, cloneSubstitution } from "./interpreter.js";
 export type { SubstitutionStorageMode } from "./interpreter.js";
 export { unifyTupleFromIds } from "./interpreter.js";
+export * from "./term-expansion.js";

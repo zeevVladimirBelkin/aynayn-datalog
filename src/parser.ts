@@ -55,12 +55,12 @@ export class Parser {
   private lexer!: Lexer; private current!: Token; private sourceFile: string | undefined;
   parse(source: string, sourceFile?: string): Program {
     this.sourceFile = sourceFile;
-    this.lexer = new Lexer(source); this.current = this.lexer.next(); const clauses: Clause[] = []; const directives: Predicate[] = [];
+    this.lexer = new Lexer(source); this.current = this.lexer.next(); const clauses: Clause[] = []; const directives: Predicate[] = []; const directiveSources: SourceLocation[] = [];
     while (this.current.kind !== "eof") {
-      if (this.accept(":-")) { directives.push(this.parsePredicate()); this.expect("."); }
+      if (this.accept(":-")) { directiveSources.push(this.location()); directives.push(this.parsePredicate()); this.expect("."); }
       else clauses.push(this.parseClause());
     }
-    return { clauses, directives };
+    return { clauses, directives, directiveSources };
   }  private parseClause(): Clause {
     const source = this.location(); const head = this.parsePredicate(); const body: Goal[] = [];
     if (this.accept(":-")) { do { body.push(this.parseGoal()); } while (this.accept(",")); }
@@ -120,8 +120,12 @@ export class Parser {
       else if (t.kind === "variable") { this.advance(); left = { kind: "variable", name: t.value }; }
       else if (t.kind === "atom") {
         this.advance();
-        if (!this.accept("(")) throw new ParseError("A bare atom is not an arithmetic expression", this.location());
-        const args: Term[] = []; if (!this.accept(")")) { do { args.push(this.parseTerm()); } while (this.accept(",")); this.expect(")"); }
+        // A bare atom in arithmetic position is a zero-argument symbol. The
+        // compiler resolves declared const/2 names to numeric literals.
+        const args: Term[] = [];
+        if (this.accept("(")) {
+          if (!this.accept(")")) { do { args.push(this.parseTerm()); } while (this.accept(",")); this.expect(")"); }
+        }
         left = { kind: "call", name: t.value, args };
       }
       else if (this.accept("(")) { left = this.parseArithmetic(); this.expect(")"); }
@@ -158,5 +162,5 @@ export function parse(source: string, sourceFile?: string): Program {
     clause.body.forEach(freezeGoal);Object.freeze(clause.body);Object.freeze(clause);
   }
   for(const directive of program.directives){directive.args.forEach(freezeTerm);Object.freeze(directive.args);Object.freeze(directive);}
-  Object.freeze(program.clauses);Object.freeze(program.directives);return Object.freeze(program);
+  Object.freeze(program.clauses);Object.freeze(program.directives);if(program.directiveSources)Object.freeze(program.directiveSources);return Object.freeze(program);
 }

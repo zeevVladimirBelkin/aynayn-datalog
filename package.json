@@ -4,11 +4,15 @@
   "description": "A JavaScript-targeting Weighted Datalog compiler and inference engine",
   "license": "MPL-2.0",
   "type": "module",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
-      "node": { "import": "./dist/index.js" },
+      "node": {
+        "import": "./dist/index.js"
+      },
       "browser": "./dist/runtime.js",
       "import": "./dist/runtime.js"
     },
@@ -18,12 +22,33 @@
     },
     "./compiler": {
       "types": "./dist/compiler.d.ts",
-      "node": { "import": "./dist/compiler.js" },
+      "node": {
+        "import": "./dist/compiler.js"
+      },
       "import": "./dist/compiler.js"
+    },
+    "./fixpoint": {
+      "types": "./dist/fixpoint.d.ts",
+      "node": {
+        "import": "./dist/fixpoint.js"
+      },
+      "import": "./dist/fixpoint.js"
+    },
+    "./weighted-forest": {
+      "types": "./dist/weighted-forest.d.ts",
+      "node": {
+        "import": "./dist/weighted-forest.js"
+      },
+      "import": "./dist/weighted-forest.js"
     }
   },
   "browser": "./dist/runtime.js",
-  "files": ["dist", "README.md", "SPEC.md", "LICENSE"],
+  "files": [
+    "dist",
+    "README.md",
+    "SPEC.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test",

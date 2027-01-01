@@ -1,8 +1,11 @@
-﻿import type { Goal, Predicate, Program, Term } from "./ast.js";
+import type { ArithmeticExpression, Goal, Predicate, Program, Term, TermExpansionMacro } from "./ast.js";
 import { parse } from "./parser.js";
 import { readForeignDeclarations, readForeignPredicateDeclarations, type ForeignArgumentMode, type ForeignFunctionDeclaration, type ForeignPredicateDeclaration } from "./ffi.js";
 import { validateProgramTypes } from "./types.js";
 import { lowerLanguageSyntax, readLanguageDeclarations, type PredicateMode } from "./language.js";
+import { expandProgramTerms, registerSourceMacros, TermExpansionRegistry, type TermExpansionOptions } from "./term-expansion.js";
+export { TermExpansionRegistry, TermExpansionError, expandProgramTerms, registerSourceMacros } from "./term-expansion.js";
+export type { TermExpansionTerm, TermExpansionContext, TermExpander, TermExpansionRegistration, TermExpansionOptions } from "./term-expansion.js";
 
 export interface ProgramIR {
   readonly irVersion: 1;
@@ -11,8 +14,10 @@ export interface ProgramIR {
   readonly foreignFunctions: readonly ForeignFunctionDeclaration[];
   readonly foreignPredicates: readonly ForeignPredicateDeclaration[];
   readonly dependencies: readonly { readonly from: string; readonly to: string; readonly negative: boolean }[];
+  readonly dynamicConsults: NonNullable<Program["dynamicConsults"]>;
 }
-export interface CompileOptions { readonly foreignModules?: Readonly<Record<string,string>>; readonly runtimeModule?: string }
+export type DatalogBuildMode = "training" | "production";
+export interface CompileOptions { readonly foreignModules?: Readonly<Record<string,string>>; readonly runtimeModule?: string; readonly buildMode?: DatalogBuildMode; readonly termExpansions?: TermExpansionRegistry; readonly termExpansionOptions?: TermExpansionOptions }
 export class CompileError extends Error { constructor(message:string){super(message);this.name="CompileError";} }
 
 function jsonTerm(value:unknown, file:string, predicate:string, atomStrings=false):Term {
@@ -61,12 +66,12 @@ function jsonFacts(source:string,file:string):Program {
   }
   return {clauses,directives:[]};
 }
-/** Loads a source file and its compile-time consult dependencies into one AST. */
-export async function loadProgramFile(entryFile:string):Promise<Program>{
+/** Expands static consults and records dynamic JSON consult schemas without embedding their values. */
+export async function loadProgramFile(entryFile:string,buildMode:DatalogBuildMode="production"):Promise<Program>{
   const {readFile,realpath}=await import("node:fs/promises");
-  const {dirname,extname,resolve}=await import("node:path");
-  const clauses:Program["clauses"][number][]=[], directives:Predicate[]=[];
-  const loaded=new Set<string>(), active:string[]=[];
+  const {dirname,extname,resolve,relative,sep}=await import("node:path");
+  const clauses:Program["clauses"][number][]=[], directives:Predicate[]=[], directiveSources:NonNullable<Program["directiveSources"]>[number][]=[], dynamicConsults:NonNullable<Program["dynamicConsults"]>[number][]=[], termExpansionMacros:TermExpansionMacro[]=[];
+  const loaded=new Set<string>(), loadedMacroFiles=new Set<string>(), active:string[]=[];
   const visit=async(requestedPath:string):Promise<void>=>{
     const file=await realpath(resolve(requestedPath));
     if(active.includes(file))throw new CompileError("Cyclic consult dependency: "+[...active,file].join(" -> "));
@@ -79,12 +84,70 @@ export async function loadProgramFile(entryFile:string):Promise<Program>{
       if(extension===".json") clauses.push(...jsonFacts(source,file).clauses);
       else{
         const program=parse(source.replace(/^\uFEFF/,""),file);
-        for(const directive of program.directives){
-          if(directive.name!=="consult"){directives.push(directive);continue;}
-          if(directive.args.length!==1)throw new CompileError("consult/1 expected in "+file);
+        for(let directiveIndex=0;directiveIndex<program.directives.length;directiveIndex++){
+          const directive=program.directives[directiveIndex]!;
+          if(directive.name!=="consult"){directives.push(directive);directiveSources.push(program.directiveSources?.[directiveIndex]??{offset:0,line:1,column:1,file});continue;}
+          if(directive.args.length!==1&&directive.args.length!==2)throw new CompileError("consult/1 or consult/2 expected in "+file);
           const target=directive.args[0]!;
-          if(target.kind!=="string"&&target.kind!=="atom")throw new CompileError("consult/1 path must be a string or atom in "+file);
-          await visit(resolve(dirname(file),target.value));
+          if(target.kind!=="string"&&target.kind!=="atom")throw new CompileError("consult path must be a string or atom in "+file);
+          const mode=directive.args[1];
+          if(mode&&mode.kind!=="atom")throw new CompileError("consult/2 mode must be the atom static, dynamic, configurable, mode_dependent or macros in "+file);
+          if(mode&&mode.value!=="static"&&mode.value!=="dynamic"&&mode.value!=="mode_dependent"&&mode.value!=="configurable"&&mode.value!=="macros")throw new CompileError("Unsupported consult mode "+mode.value+" in "+file);
+          const dependency=resolve(dirname(file),target.value);
+          if(mode?.value==="macros"){
+            if(extname(dependency).toLowerCase()!==".pl")throw new CompileError("Macro consult requires a .pl source file: "+dependency);
+            const canonical=await realpath(dependency);
+            if(active.includes(canonical))throw new CompileError("Cyclic consult dependency: "+[...active,canonical].join(" -> "));
+            if(loadedMacroFiles.has(canonical))continue;
+            const macroProgram=parse((await readFile(canonical,"utf8")).replace(/^\uFEFF/,""),canonical);
+            if(macroProgram.directives.length)throw new CompileError("Macro library must not contain directives: "+canonical);
+            if(!macroProgram.clauses.length)throw new CompileError("Macro library contains no term_expansion/2 declarations: "+canonical);
+            for(const declaration of macroProgram.clauses){
+              if(declaration.head.name!=="term_expansion"||declaration.head.args.length!==2||declaration.body.length)
+                throw new CompileError("Macro library may contain only term_expansion(Pattern, Replacement) facts: "+canonical+":"+declaration.source.line);
+              const [pattern,replacement]=declaration.head.args;
+              if(!pattern||pattern.kind==="variable"||pattern.kind==="reference")throw new CompileError("Macro pattern must be an atom or compound term: "+canonical+":"+declaration.source.line);
+              const replacements=replacement?.kind==="list"?replacement.items:(replacement?[replacement]:[]);
+              if(!replacements.length)throw new CompileError("Macro replacement must not be empty: "+canonical+":"+declaration.source.line);
+              for(const item of replacements)if(item.kind!=="atom"&&item.kind!=="compound")throw new CompileError("Macro replacement entries must be predicate heads: "+canonical+":"+declaration.source.line);
+              termExpansionMacros.push({pattern,replacements,source:declaration.source,name:"source-macro-"+(termExpansionMacros.length+1)});
+            }
+            loadedMacroFiles.add(canonical);
+            continue;
+          }
+          // configurable/mode_dependent keeps facts replaceable in training;
+          // production folds the consulted inventory into the generated program.
+          const effectiveMode=(mode?.value==="mode_dependent"||mode?.value==="configurable")?(buildMode==="training"?"dynamic":"static"):(mode?.value??"static");
+          if(effectiveMode==="dynamic"){
+            if(extname(dependency).toLowerCase()!==".json")throw new CompileError("Dynamic consult currently supports JSON fact files only: "+dependency);
+            const canonical=await realpath(dependency);
+            if(active.includes(canonical))throw new CompileError("Cyclic consult dependency: "+[...active,canonical].join(" -> "));
+            const parsedFacts=jsonFacts(await readFile(canonical,"utf8"),canonical);
+            const relationMap=new Map<string,{key:string;arity:number;argumentTypes:string[]}>();
+            const infer=(term:Term):string=>term.kind==="number"?"number":term.kind==="atom"?(term.value==="true"||term.value==="false"?"boolean":"atom"):term.kind==="string"?"string":term.kind==="list"?"list":"term";
+            for(const clause of parsedFacts.clauses){
+              const key=clause.head.name+"/"+clause.head.args.length;
+              let relation=relationMap.get(key);
+              if(!relation){relation={key,arity:clause.head.args.length,argumentTypes:clause.head.args.map(infer)};relationMap.set(key,relation);}
+              else clause.head.args.forEach((term,index)=>{
+                const previous=relation!.argumentTypes[index]!,next=infer(term);
+                if(previous!==next)relation!.argumentTypes[index]=previous==="integer"&&next==="float"||previous==="float"&&next==="integer"?"number":"any";
+              });
+            }
+            const relations=[...relationMap.values()];
+            const declarations=parsedFacts.clauses.filter(c=>c.head.name==="const");
+            if(declarations.length && mode?.value!=="mode_dependent" && mode?.value!=="configurable")
+              throw new CompileError("const/2 declarations must be statically consulted or use configurable: "+canonical);
+            const constantNames=declarations.map(c=>{
+              const [name,value]=c.head.args;
+              if(c.head.args.length!==2||name?.kind!=="atom"||value?.kind!=="number"||!Number.isFinite(value.value))
+                throw new CompileError("Expected const(Name, Number) in "+canonical);
+              return name.value;
+            });
+            const duplicate=relations.find(relation=>dynamicConsults.some(item=>item.relations.some(existing=>existing.key===relation.key)));
+            if(duplicate)throw new CompileError("Dynamic relation consulted more than once: "+duplicate.key);
+            dynamicConsults.push({path:relative(dirname(resolve(entryFile)),canonical).split(sep).join("/"),relations,...(constantNames.length?{constantNames}:{})});
+          } else await visit(dependency);
         }
         clauses.push(...program.clauses);
       }
@@ -92,7 +155,11 @@ export async function loadProgramFile(entryFile:string):Promise<Program>{
     }finally{active.pop();}
   };
   await visit(entryFile);
-  return {clauses,directives};
+  const staticKeys=new Set(clauses.map(clause=>clause.head.name+"/"+clause.head.args.length));
+  for(const consult of dynamicConsults)for(const relation of consult.relations){
+    if(relation.key!=="const/2"&&staticKeys.has(relation.key))throw new CompileError("Dynamic relation conflicts with a statically loaded predicate: "+relation.key);
+  }
+  return {clauses,directives,dynamicConsults,directiveSources,termExpansionMacros};
 }
 
 function variables(term:Term, output:Set<string>):void {
@@ -108,6 +175,62 @@ function goalVars(goal:Goal):Set<string> {
   else {visit(goal.target); const expr=(e:typeof goal.expression):void=>{if(e.kind==="variable")out.add(e.name);else if(e.kind==="binary"){expr(e.left);expr(e.right);}else if(e.kind==="unary")expr(e.operand);else if(e.kind==="call")e.args.forEach(visit);};expr(goal.expression);}
   return out;
 }
+/** Resolve const(Name, Number) facts in arithmetic expressions and remove their declarations from runtime relations. */
+function resolveCompileTimeConstants(program:Program):Program {
+  const constants=new Map<string,number>();
+  for(const clause of program.clauses){
+    if(clause.head.name!=="const")continue;
+    if(clause.head.args.length!==2||clause.body.length!==0)
+      throw new CompileError("const/2 must be a fact with exactly two arguments: const(Name, Number)");
+    const [name,value]=clause.head.args;
+    if(name?.kind!=="atom")throw new CompileError("The first argument of const/2 must be an atom name");
+    if(value?.kind!=="number"||!Number.isFinite(value.value))
+      throw new CompileError("The value of compile-time constant "+name.value+" must be a finite number");
+    if(constants.has(name.value))throw new CompileError("Duplicate compile-time constant: "+name.value);
+    constants.set(name.value,value.value);
+  }
+  const dynamic=new Set<string>();
+  for(const consult of program.dynamicConsults??[])for(const name of consult.constantNames??[]){
+    if(constants.has(name)||dynamic.has(name))throw new CompileError("Duplicate constant: "+name);
+    dynamic.add(name);
+  }
+  if(!constants.size&&!dynamic.size)return program;
+  const clauses=program.clauses.filter(c=>c.head.name!=="const").map(clause=>{
+    // One binding per name per rule. '$' cannot appear in a source variable.
+    const bindings=new Map<string,string>();
+    const body:Goal[]=[];
+    function resolve(name:string):Extract<ArithmeticExpression,{kind:"number"|"variable"}>{
+      if(constants.has(name))return {kind:"number",value:constants.get(name)!};
+      if(!dynamic.has(name))throw new CompileError("Unknown constant: "+name);
+      const variable="$weight"+bindings.size;
+      if(!bindings.has(name)){
+        bindings.set(name,variable);
+        body.push({kind:"call",predicate:{name:"const",args:[{kind:"atom",value:name},{kind:"variable",name:variable}]}});
+      }
+      return {kind:"variable",name:bindings.get(name)!};
+    }
+    function expression(item:ArithmeticExpression):ArithmeticExpression{
+      if(item.kind==="call"&&!item.args.length&&(constants.has(item.name)||dynamic.has(item.name)))return resolve(item.name);
+      if(item.kind==="binary")return {...item,left:expression(item.left),right:expression(item.right)};
+      if(item.kind==="unary")return {...item,operand:expression(item.operand)};
+      return item;
+    }
+    for(const goal of clause.body){
+      const lowered=goal.kind==="is"?{...goal,expression:expression(goal.expression)}:goal;
+      body.push(lowered);
+    }
+    // Explicit head references preserve literal facts in production.
+    const args=clause.head.args.map(term=>{
+      if(term.kind!=="compound"||term.functor!=="const"||term.args.length!==1)return term;
+      const name=term.args[0];
+      if(name?.kind!=="atom")throw new CompileError("Expected const(Name) in rule head");
+      return resolve(name.value);
+    });
+    return {...clause,head:{...clause.head,args},body};
+  });
+  return {...program,clauses};
+}
+
 function predicateKey(p:Predicate):string{return `${p.name}/${p.args.length}`;}
 function validateSafety(program:Program,foreignModes:ReadonlyMap<string,readonly ForeignArgumentMode[]> = new Map(),localModes:ReadonlyMap<string,readonly PredicateMode[]> = new Map()):void {
   for(const clause of program.clauses){
@@ -169,8 +292,10 @@ function validateStratification(edges:ProgramIR["dependencies"]):void {
 }
 export function compileToIR(source:string,options:CompileOptions={}):ProgramIR {
   const parsed=parse(source);
-  if(parsed.directives.some((directive)=>directive.name==="consult"))throw new CompileError("consult/1 is a compile-time file directive; use compileFileToIR()");
-  const language=readLanguageDeclarations(parsed),program=lowerLanguageSyntax(parsed);
+  if(parsed.directives.some((directive)=>directive.name==="consult"))throw new CompileError("consult is a compile-time file directive; use compileFileToIR()");
+  const expanded=expandProgramTerms(parsed,options.termExpansions,options.termExpansionOptions);
+  const resolved=resolveCompileTimeConstants(expanded);
+  const language=readLanguageDeclarations(resolved),program=lowerLanguageSyntax(resolved);
   const foreignFunctions=readForeignDeclarations(program);
   const foreignPredicates=readForeignPredicateDeclarations(program);
   validateSafety(program,new Map(foreignPredicates.map((declaration)=>[declaration.name+"/"+declaration.argumentTypes.length,declaration.argumentModes])),language.modes);
@@ -181,10 +306,15 @@ export function compileToIR(source:string,options:CompileOptions={}):ProgramIR {
   validateProgramTypes(program,foreignFunctions,foreignPredicates);
   for(const fn of [...foreignFunctions,...foreignPredicates])if(!options.foreignModules?.[fn.module])throw new CompileError("Missing build configuration for foreign module "+fn.module);
   const deps=dependencies(program);validateStratification(deps);
-  return {irVersion:1,clauses:program.clauses,directives:program.directives,foreignFunctions,foreignPredicates,dependencies:deps};
+  return {irVersion:1,clauses:program.clauses,directives:program.directives,foreignFunctions,foreignPredicates,dependencies:deps,dynamicConsults:[]};
 }
 export async function compileFileToIR(entryFile:string,options:CompileOptions={}):Promise<ProgramIR> {
-  const parsed=await loadProgramFile(entryFile);
+  const loaded=await loadProgramFile(entryFile,options.buildMode??"production");
+  const registry=new TermExpansionRegistry();
+  for(const registration of options.termExpansions?.snapshot()??[])registry.register(registration.name,registration.expand);
+  registerSourceMacros(registry,loaded.termExpansionMacros??[]);
+  const expanded=expandProgramTerms(loaded,registry,options.termExpansionOptions);
+  const parsed=resolveCompileTimeConstants(expanded);
   const language=readLanguageDeclarations(parsed),program=lowerLanguageSyntax(parsed);
   const foreignFunctions=readForeignDeclarations(program), foreignPredicates=readForeignPredicateDeclarations(program);
   validateSafety(program,new Map(foreignPredicates.map((d)=>[d.name+"/"+d.argumentTypes.length,d.argumentModes])),language.modes);
@@ -195,7 +325,7 @@ export async function compileFileToIR(entryFile:string,options:CompileOptions={}
   validateProgramTypes(program,foreignFunctions,foreignPredicates);
   for(const fn of [...foreignFunctions,...foreignPredicates])if(!options.foreignModules?.[fn.module])throw new CompileError("Missing build configuration for foreign module "+fn.module);
   const deps=dependencies(program);validateStratification(deps);
-  return {irVersion:1,clauses:program.clauses,directives:program.directives,foreignFunctions,foreignPredicates,dependencies:deps};
+  return {irVersion:1,clauses:program.clauses,directives:program.directives,foreignFunctions,foreignPredicates,dependencies:deps,dynamicConsults:program.dynamicConsults??[]};
 }
 
 export function emitJavaScriptModule(ir:ProgramIR,options:CompileOptions):string {
@@ -204,7 +334,7 @@ export function emitJavaScriptModule(ir:ProgramIR,options:CompileOptions):string
   const lines:string[]=[];let index=0;const aliases=new Map<string,string>();
   lines.push(`import { FixpointEngine as __FixpointEngine } from ${JSON.stringify(options.runtimeModule??"@aynayn/datalog/runtime")};`);
   for(const [name,specifier] of imports){const alias=`__foreign${index++}`;aliases.set(name,alias);lines.push(`import * as ${alias} from ${JSON.stringify(specifier)};`);}
-  lines.push(`export const programIR = Object.freeze(${JSON.stringify({irVersion:ir.irVersion,clauses:ir.clauses,directives:ir.directives,dependencies:ir.dependencies})});`);
+  lines.push(`export const programIR = Object.freeze(${JSON.stringify({irVersion:ir.irVersion,clauses:ir.clauses,directives:ir.directives,dependencies:ir.dependencies,dynamicConsults:ir.dynamicConsults})});`);
   const bindings=ir.foreignFunctions.map((fn)=>`${JSON.stringify(`${fn.name}/${fn.argumentTypes.length}`)}: ${aliases.get(fn.module)}[${JSON.stringify(fn.exportName)}]`);
   lines.push(`export const foreignFunctions = Object.freeze({${bindings.join(",")}});`);
   const ruleKernels=ir.clauses.filter((clause)=>clause.body.length>0).map((clause,ruleIndex)=>{
