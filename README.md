@@ -19,8 +19,9 @@ AynAyn Datalog is a general-purpose declarative rule engine intended for Node.js
 - Opaque, nominally typed host-object references (ref(Type)) that preserve AynAyn Token/Word object identity without copying or serializing objects; references can flow through facts, unification, indexes, queries, and synchronous FFI.
 - Generic ref_field/3 and ref_fields/3 relational FFI helpers for safe host-object access and heterogeneous multi-field projection, plus a language-neutral MorphAnalysis reference model with extensible feature maps.
 - JavaScript FFI with logical module names resolved to ES modules through build configuration: numeric foreign functions and synchronous relational foreign predicates (zero/one/multiple result tuples), with per-argument in/out/inout modes and static input-binding checks.
-- Compile-time consult/1 for relative .pl and JSON fact files, with recursive loading, duplicate suppression, cycle detection, source-file locations, and a unified AST.
+- Compile-time consult/1 and consult/2 for relative .pl/JSON dependencies, static/dynamic/configurable inventories, and training-vs-production constants; recursive loading, duplicate suppression, cycle detection, source locations, and a unified AST.
 - Structured compiler IR and executable ES-module generation with statically imported FFI bindings, specialized per-rule head-projection kernels, and createEngine()/query() entrypoints.
+- Compile-time term_expansion/2 source macros and ordered host AST expanders.
 - Browser-safe runtime entrypoint (@aynayn/datalog/runtime) without Node.js built-in dependencies.
 
 This is an early prototype, not yet a complete or stable language implementation. Full proof trees, calibration across speaker-disjoint control sets, incremental maintenance for complex non-call negation, fully fused join loops, async foreign calls, and further join-planner optimization remain in development.
@@ -46,7 +47,7 @@ File-based compilation uses compileFileToIR(path). The directives consult('relat
 
 Here person_value1("unknown") contains a string and person_value2(unknown) contains an atom.
 
-See [SPEC.md](SPEC.md) for the evolving language and runtime specification.
+Start with the [Developer Guide](docs/guide.md) for a practical introduction and runnable examples. Run `npm run example:tour` for an executable feature tour. See [SPEC.md](SPEC.md) for the evolving language and runtime specification.
 
 ### Language extensions
 

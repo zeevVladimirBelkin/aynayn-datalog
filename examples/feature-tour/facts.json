@@ -1,0 +1,17 @@
+{
+  "parent": {
+    "numbersOrAtoms": [
+      ["alice", "bob"],
+      ["bob", "carol"],
+      ["alice", "dana"]
+    ]
+  },
+  "person": { "numbersOrAtoms": ["alice", "bob", "carol", "dana", "erin"] },
+  "blocked": { "numbersOrAtoms": ["erin"] },
+  "candidate": ["pal_e", "pal_a"],
+  "evidence": [
+    ["pal_e", "input_e", "input_vowel", 1, 1, 0.95, ["mark_1"]],
+    ["pal_e", "morph_e", "morphology", 0.8, 1, 0.9, ["analysis_7"]],
+    ["pal_a", "input_a", "input_vowel", 1, 1, 0.25, ["mark_1"]]
+  ]
+}
