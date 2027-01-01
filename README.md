@@ -26,6 +26,12 @@ AynAyn Datalog is a general-purpose declarative rule engine intended for Node.js
 
 This is an early prototype, not yet a complete or stable language implementation. Full proof trees, calibration across speaker-disjoint control sets, incremental maintenance for complex non-call negation, fully fused join loops, async foreign calls, and further join-planner optimization remain in development.
 
+## Project origin and attribution
+
+AynAyn Datalog was initiated by [Zeev Belkin](https://github.com/zeevVladimirBelkin) as part of the AynAyn multilingual text-research project. Zeev leads the project's architecture, language and runtime design, technical direction, and feature prioritization. Development uses AI-assisted implementation tools, including OpenAI ChatGPT and Codex, under his direction, with ongoing human review and validation.
+
+See [AUTHORS.md](AUTHORS.md) for the project roles and development acknowledgements.
+
 ## Development
 
 Requirements: Node.js 20 or later.
